@@ -1,0 +1,15 @@
+{
+  "name": "code-traffic-control",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A live tower for your coding agents: every agent is a plane.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {"node": ">=22.13"},
+  "scripts": {
+    "setup": "node setup.js",
+    "test": "node --test test/*.test.js && python3 test/sessions.py && python3 test/work.py && python3 test/setup.py",
+    "test:page": "node test/live.cjs && node test/live-eta.cjs && node test/live-answer.cjs && node test/live-clash.cjs && node test/live-fuel.cjs && node test/live-sign.cjs && node test/live-terminal.cjs && node test/live-heading.cjs && node test/live-flap.cjs && node test/live-scope.cjs"
+  },
+  "devDependencies": {"playwright": "1.65.1"}
+}

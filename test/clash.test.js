@@ -1,0 +1,25 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import {clashes, crowded} from '../clash.js'; import {flights} from '../flights.js';
+const at = m => new Date(Date.UTC(2026, 0, 1, 12, m)).toISOString(), NOW = Date.parse(at(60));
+const W = (files, o = {}) => ({repo: 'acme/shop', place: 'x', dir: 'd' + Math.random(), branch: 'b' + Math.random(), base: at(0), files, ...o});
+const F = (id, files, o = {}, w = {}) => ({id: id + '@1', job: id, machine: 'studio', parent: null, own: [], prs: [], work: files ? [W(files, w)] : [], ...o});
+const PR = (n, files, o = {}) => [`acme/shop#${n}`, {key: `acme/shop#${n}`, repo: 'acme/shop', number: n, title: 'PR ' + n, branch: 'p' + n, created: at(5), pushed: at(5), merged: null, closed: null, files, checks: {state: 'none'}, ...o}];
+const run = (l, prs = [], crowd = {}) => clashes(l, new Map(prs), new Map(Object.entries(crowd).map(([k, v]) => [k, new Set(v)]))), kinds = r => r.map(c => [c.kind, c.files.join()]);
+
+test('two agents on the same file clash, on two machines too', () => { const r = run([F('a', ['x.js', 'y.js']), F('b', ['y.js', 'z.js'], {machine: 'laptop'})]); assert.deepEqual(kinds(r), [['both', 'y.js']]); assert.equal(r[0].id, 'a~b'); assert.equal(r[0].same, false); });
+test('the same project, folder or file name elsewhere is no clash', () => { assert.equal(run([F('a', ['x.js'], {}, {dir: 'one'}), F('b', ['y.js'], {}, {dir: 'one'})]).length, 0); assert.equal(run([F('a', ['x.js']), F('b', ['x.js'], {}, {repo: 'acme/site'})]).length, 0); });
+test('a project with no GitHub is only itself on its own machine', () => { const o = {repo: null, place: 'p'}; assert.equal(run([F('a', ['x.js'], {}, o), F('b', ['x.js'], {}, o)]).length, 1); assert.equal(run([F('a', ['x.js'], {}, o), F('b', ['x.js'], {machine: 'laptop'}, o)]).length, 0); });
+test('one folder is said to be one folder', () => assert.equal(run([F('a', ['x.js'], {}, {dir: 'one'}), F('b', ['x.js'], {}, {dir: 'one'})])[0].same, true));
+test('an agent and the helper it started don’t clash', () => assert.equal(run([F('a', ['x.js']), F('b', ['x.js'], {parent: 'a'})]).length, 0));
+test('lock files never count, and crowded notes don’t', () => { assert.equal(run([F('a', ['package-lock.json', 'docs/STATE.md']), F('b', ['package-lock.json', 'docs/STATE.md'])], [], {'acme/shop': ['docs/STATE.md']}).length, 0); assert.equal(run([F('a', ['docs/STATE.md']), F('b', ['docs/STATE.md'])]).length, 1); });
+test('crowded: notes that a fifth of the last changes touch, never code or database steps', () => { const l = Array.from({length: 10}, (_, i) => [...(i < 2 ? ['docs/STATE.md', 'crm.rs', 'drizzle/meta/_journal.json'] : []), 'a' + i, i ? 'b' : 'rare.md']); assert.deepEqual([...crowded(l)], ['docs/STATE.md']); assert.equal(crowded(l.slice(0, 7)).size, 0); });
+test('open pull requests count too, whoever reports them', () => assert.deepEqual(kinds(run([F('a', ['x.js']), F('pr:acme/shop#7', null, {prs: ['acme/shop#7'], machine: null})], [PR(7, ['x.js'])])), [['both', 'x.js']]));
+test('a branch and its own pull request are one piece of work', () => { const l = [F('a', ['x.js'], {}, {branch: 'p7'}), F('pr:acme/shop#7', null, {prs: ['acme/shop#7'], machine: null})]; assert.equal(run(l, [PR(7, ['x.js'])]).length, 0); });
+test('a change that landed on a file you started from before', () => { const p = {merged: at(20)}, r = run([F('a', ['x.js'], {}, {base: at(10)})], [PR(7, ['x.js'], p)]); assert.deepEqual(kinds(r), [['under', 'x.js']]); assert.equal(r[0].pr, 'acme/shop#7'); assert.equal(run([F('a', ['x.js'], {}, {base: at(20)})], [PR(7, ['x.js'], p)]).length, 0, 'it has it'); assert.equal(run([F('a', ['y.js'], {}, {base: at(10)})], [PR(7, ['x.js'], p)]).length, 0, 'another file'); });
+test('its own merged work isn’t in its way', () => { assert.equal(run([F('a', ['x.js'], {own: ['acme/shop#7']}, {base: at(10)})], [PR(7, ['x.js'], {merged: at(20)})]).length, 0); assert.equal(run([F('a', ['x.js'], {}, {base: at(10), branch: 'p7'})], [PR(7, ['x.js'], {merged: at(20)})]).length, 0); });
+test('when one of two lands, it stays the same warning', () => { const a = F('a', ['x.js']), b = F('b', ['x.js'], {own: ['acme/shop#7'], prs: ['acme/shop#7']}); const one = run([a, b], [PR(7, ['x.js'])]), two = clashes([a], new Map([PR(7, ['x.js'], {merged: at(30)})]), new Map()); assert.equal(one[0].id, 'a~b'); assert.equal(two[0].kind, 'under'); });
+test('from reports to a clash, and only while it’s running', () => {
+  const J = (id, status, files) => ({id, title: id, project: 'P', repo: 'acme/shop', app: 'codex', prs: [], heads: [], ask: null, parent: null, work: [W(files)], runs: [{n: 1, status, asked: at(1), started: at(1), done: status === 'running' ? null : at(9), model: 'x'}]});
+  const go = s => flights({studio: {jobs: [J('a', 'running', ['x.js']), J('b', s, ['x.js'])]}}, new Map(), NOW).filter(f => !['land', 'stop'].includes(f.ph.at(-1)[1]));
+  assert.equal(run(go('running')).length, 1); assert.equal(run(go('completed')).length, 0);
+});
