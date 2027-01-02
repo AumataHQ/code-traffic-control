@@ -2,11 +2,12 @@
 // Listed viewers can answer an open question and, when enabled, request cleanup of confirmed lost luggage.
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import {createHash} from 'node:crypto'; import {DatabaseSync} from 'node:sqlite';
 import {weather, statusFeeds} from './weather.js';
-import {holder} from './held.js'; import {flights, state, cleanReadings} from './flights.js'; import * as github from './github.js'; import {afterLanding, savedLandings} from './after.js'; import {guess, begun, moved, lateAfter} from './eta.js'; import {clashes, crowded} from './clash.js'; import {pool, gauge, order} from './fuel.js'; import {localFuel} from './fuel-local.js'; import {codes, next, letter, MINE} from './sign.js'; import {slot as spot, yard, plane, kind, over as ended, failed, hosted, seen as inView, number} from './terminal.js'; import {reader} from './runners.js';
+import {holder} from './held.js'; import {flights, state, cleanReadings} from './flights.js'; import * as github from './github.js'; import {afterLanding, savedLandings} from './after.js'; import {guess, begun, moved, lateAfter} from './eta.js'; import {clashes, crowded} from './clash.js'; import {pool, gauge, order} from './fuel.js'; import {localFuel, mappedSources} from './fuel-local.js'; import {codes, next, letter, MINE} from './sign.js'; import {slot as spot, yard, plane, kind, over as ended, failed, hosted, seen as inView, number} from './terminal.js'; import {reader} from './runners.js';
 import {clearance, cleanLocal} from './clearance.js';
 import {cleanupQueue} from './cleanup.js';
 import {startUsage, validFuel, backupTrouble} from './usage-store.js';
 import {startMeter} from './usage-meter.js';
+import {collectLocal, startRefresh} from './usage-refresh.js';
 
 const HOME = os.homedir(), DIR = import.meta.dirname, env = process.env;
 const CONFIG = env.MEISTERMOTO_CONFIG || HOME + '/.config/meistermoto/config.json'; if (!fs.existsSync(CONFIG)) { console.error(`The tower isn’t set up yet: there are no settings at ${CONFIG}\nRun  node setup.js  first.`); process.exit(1); }
@@ -190,6 +191,35 @@ let worth = {};
 startMeter(DATA, [...new Set([...Object.keys(cfg.machines), ...Object.keys(cfg.meters || {})])], w => { worth = w; wake(); });
 // Optional read-only local quota bridge (off unless MEISTERMOTO_FUEL_DIR is set): its tanks join the gauges at status time only, never the tower's fuel history or usage records.
 const local = localFuel(env.MEISTERMOTO_FUEL_DIR);
+const localConfigured = !!mappedSources(env.MEISTERMOTO_FUEL_DIR)?.size;
+// A reporter pulls one idempotent request on its normal heartbeat. Only
+// wait for reporters that announced support in a full report.
+let pendingFuel;
+const fuelReporters = now => Object.keys(reports).filter(id => machines[id].checksFuel && machines[id].ok && now - machines[id].heard <= QUIET);
+function checkReporters(since) {
+  const waiting = new Set(fuelReporters(since));
+  if (!waiting.size) return null;
+  return new Promise(resolve => {
+    let fresh = true;
+    const done = () => {
+      clearTimeout(timeout);
+      pendingFuel = null;
+      resolve(!waiting.size && fresh);
+    };
+    const timeout = setTimeout(done, 60000);
+    pendingFuel = (id, r, reply) => {
+      if (!waiting.has(id)) return;
+      if (r.fuelCheck !== since || r.same) { reply.refreshFuel = since; return; }
+      waiting.delete(id);
+      fresh &&= reports[id].fuel.some(t => t.read >= since);
+      if (!waiting.size) done();
+    };
+  });
+}
+const refresh = startRefresh({
+  collect: since => collectLocal(env.MEISTERMOTO_FUEL_DIR, local, since),
+  reporters: checkReporters, changed: () => wake()
+});
 const fuel = now => {
   const seen = new Set(tanks.map(t => t.id));
   // Local tanks are read-only and separate: their ids derive only from the safe label, and a local tank never shadows a reported one.
@@ -312,6 +342,10 @@ import {evidence, luggage} from './luggage.js';
 import {briefing} from './briefing.js';
 const brief = briefing(db);
 let sent = new Map(), side = '', hub = {ok: true, heard: 0, error: ''}; const eyes = new Set();
+// Reduced calendar rows have no merge evidence. If a late-linked PR brings
+// one back into view, let savedLandings read its last full snapshot from disk.
+let calendarOnly = new Set();
+const landingHistory = {get: id => calendarOnly.has(id) ? undefined : sent.get(id)};
 const eta = (f, now) => { const e = promise(f, now), on = x => x && x + Math.round(e.held); return e ? {due: on(e.likely), slow: on(e.slow), first: on(e.due), late: on(e.late ?? (e.due && lateAfter(e.due))), basis: [e.source, e.n]} : {}; };
 const shown = (f, now) => { const s = state(f); return !['land', 'stop'].includes(s[1]) || now - s[0] < DAY; };
 const visible = now => flights(reports, prs, now).filter(f => shown(f, now));
@@ -325,8 +359,22 @@ const cleanup = cfg.cleanup === true ? cleanupQueue(db, {reports, machines, prs,
 const CANT_VIA = {Claude: 'claude', 'Claude Code': 'claude', Codex: 'codex'};
 const cantStale = (f, m) => !!m?.cant?.some(c => CANT_VIA[c] === f.via);
 function look() {
-  const now = Date.now(), all = visible(now), up = all.filter(f => !['land', 'stop'].includes(state(f)[1])), busy = [...new Set(up.map(f => f.p))], next = new Map(), change = [];
-  const after = afterLanding(all, prs, jobs, ground?.bare(), savedLandings(db, sent, now));
+  const now = Date.now(), reported = flights(reports, prs, now), all = reported.filter(f => shown(f, now));
+  const up = all.filter(f => !['land', 'stop'].includes(state(f)[1])), busy = [...new Set(up.map(f => f.p))], next = new Map(), change = [];
+  // A fall-back day can be 25 hours long. Send only the extra calendar rows
+  // from current reports. Keep them out of the rolling views, ETA learning and storage.
+  const nextCalendar = new Set();
+  for (const f of reported) {
+    const age = now - over(f);
+    if (age < DAY || age >= 25 * HOURS) continue;
+    nextCalendar.add(f.id);
+    const cs = f.machine && !signs.has(f.id) ? code[f.machine] : callsign(f, all);
+    const o = {id: f.id, cs, p: f.p, n: f.n, by: f.by, on: machines[f.machine]?.name, via: f.via,
+      ph: f.ph, c: COLORS[repos[f.p]] || '#9fb0c3', links: f.links};
+    const j = JSON.stringify(o); next.set(f.id, j);
+    if (sent.get(f.id) !== j) change.push(o);
+  }
+  const after = afterLanding(all, prs, jobs, ground?.bare(), savedLandings(db, landingHistory, now));
   const bags = cleanup ? cleanup.current(now, all).bags : luggage(all, prs, machines, now, QUIET);
   expire(now); fill(now); place.clear();
   const crews = flightCrews(reports, all, id => machines[id]?.ok && now - machines[id].heard <= QUIET);
@@ -359,7 +407,8 @@ function look() {
     const j = JSON.stringify(o); next.set(f.id, j);
     if (sent.get(f.id) !== j) { change.push(o); const s = state(f), end = ['land', 'stop'].includes(s[1]); put.flight.run(f.id, f.p, f.n, f.by, f.machine, Math.round(f.ph[0][0]), end ? Math.round(s[0]) : null, end ? s[1] : null, j, now); }
   }
-  const gone = [...sent.keys()].filter(k => !next.has(k)); sent = next; const before = JSON.stringify(hot); warn(all, now);
+  const gone = [...sent.keys()].filter(k => !next.has(k)); sent = next; calendarOnly = nextCalendar;
+  const before = JSON.stringify(hot); warn(all, now);
   const s = JSON.stringify(status()), msg = {}; if (JSON.stringify(hot) !== before) msg.clashes = hot;
   const was = JSON.stringify(crew); try { crew = crewNow(all, now); } catch (e) { console.error('crew', e); } if (JSON.stringify(crew) !== was) msg.crew = crew;
   if (change.length) msg.flights = change; if (gone.length) msg.gone = gone; if (s !== side) Object.assign(msg, JSON.parse(side = s));
@@ -372,7 +421,7 @@ function look() {
   } catch (e) { console.error('briefing', e.code || 'update failed'); }
   if (Object.keys(msg).length) say({now, ...msg});
 }
-const status = () => ({...(copy => copy && {copy})(backupTrouble(DATA)), fuel: fuel(Date.now()), dark: dark(), machines: Object.values(machines).map(m => ({id: m.id, name: m.name, code: m.code, heard: m.heard, quiet: Date.now() - m.heard > QUIET, ok: m.ok, error: m.error, cant: m.cant, help: (reports[m.id]?.jobs || []).reduce((n, j) => n + (j.helpers || 0), 0)})), github: {ok: hub.ok, heard: hub.heard, error: hub.error}});
+const status = () => { const now = Date.now(); return {refresh: {...refresh.status(), local: localConfigured, reporters: fuelReporters(now).length > 0}, ...(copy => copy && {copy})(backupTrouble(DATA)), fuel: fuel(now), dark: dark(), machines: Object.values(machines).map(m => ({id: m.id, name: m.name, code: m.code, heard: m.heard, quiet: now - m.heard > QUIET, ok: m.ok, error: m.error, cant: m.cant, help: (reports[m.id]?.jobs || []).reduce((n, j) => n + (j.helpers || 0), 0)})), github: {ok: hub.ok, heard: hub.heard, error: hub.error}}; };
 const say = m => { const s = `data: ${JSON.stringify(m)}\n\n`; for (const r of eyes) r.write(s); };
 let soon = null; const wake = () => { soon ??= setTimeout(() => { soon = null; try { look(); } catch (e) { console.error('look', e); } }, 250); };
 setInterval(wake, 5000).unref();
@@ -480,6 +529,7 @@ function hear(id, body) {
       }
     }
     put.machine.run(id, m.heard, JSON.stringify(report));
+    m.checksFuel = Number.isSafeInteger(r.fuelCheck);
     reports[id] = report; m.ok = true; m.error = ''; m.cant = report.cant; need();
     usage.fuel(readings);
   } else {
@@ -489,6 +539,7 @@ function hear(id, body) {
   const again = !reports[id] || !m.ok;
   const reply = {answers: collect(id)};
   if (r.same) reply.again = again;
+  if (!again) pendingFuel?.(id, r, reply);
   if (cleanup && !again) Object.assign(reply, cleanup.collect(id, Date.now()));
   return reply;
 }
@@ -560,7 +611,15 @@ const HOSTS = new Set([cfg.address, 'localhost', '127.0.0.1', ...cfg.names].map(
 const web = n => fs.readFileSync(path.join(DIR, 'web', n), 'utf8').trim();
 const page = () => web('page.html').replace('/*@CSS*/', () => web('style.css')).replace('<!--@LOGO-->', () => web('logo.svg')).replace('@ICON@', () => encodeURIComponent(web('icon.svg'))).replace('/*@APP*/', () => web('app.js'));
 let html = page(), version = createHash('sha1').update(html).digest('hex').slice(0, 12);
-const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; media-src https://stream.emergent.fm/stream; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const RADIO_STREAMS = [
+  'https://stream.emergent.fm/stream',
+  'https://stream.emergent.fm/chillhop',
+  'https://stream.emergent.fm/chillstep',
+  'https://stream.emergent.fm/ambient',
+  'https://stream.emergent.fm/piano',
+  'https://stream.emergent.fm/christmas',
+];
+const CSP = `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; media-src ${RADIO_STREAMS.join(' ')}; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 const reply = (res, code, type, body) => { res.writeHead(code, {'content-type': type + '; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', ...(type === 'text/html' ? {'content-security-policy': CSP} : {})}); res.end(body); };
 let receiving = 0;
 const uploads = new Map();
@@ -611,6 +670,21 @@ function handle(req, res) {
     const b = []; let n = 0; req.on('data', d => { n += d.length; n > 2e7 ? req.destroy() : b.push(d); });
     return req.on('end', () => { try { reply(res, 200, 'application/json', JSON.stringify(hear(w.machine, Buffer.concat(b).toString()))); } catch (e) { badReport(w.machine, 'The tower couldn’t read its report.'); reply(res, 400, 'application/json', JSON.stringify({error: text(e.message)})); } });
   }
+  if (url === '/refresh-usage') {
+    const answer = code => reply(res, code, 'application/json', '{}');
+    if (req.method !== 'POST') return answer(405);
+    if (!w.viewer || req.url !== url || req.headers.origin !== 'http://' + req.headers.host.toLowerCase() ||
+        !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers['content-type'] || '')) return answer(403);
+    // No provider, account, command or other input can be selected by a page.
+    if (req.headers['transfer-encoding'] || req.headers['content-length'] !== '2') return answer(400);
+    let body = '';
+    req.on('data', b => { body += b; });
+    return req.on('end', () => {
+      if (body !== '{}') return answer(400);
+      refresh.check();
+      reply(res, 202, 'application/json', JSON.stringify(refresh.status()));
+    });
+  }
   if (req.method === 'POST' && (url === '/cleanup' || url === '/cleanup-all')) {
     const by = device(plain(req.socket.remoteAddress)), bulk = url === '/cleanup-all', limit = bulk ? 1024 * 1024 : 4096;
     const deny = (status, error) => reply(res, status, 'application/json', JSON.stringify({error}));
@@ -655,4 +729,4 @@ function handle(req, res) {
 const listen = a => { const s = http.createServer(handle); s.on('error', e => { console.error(`${a}:${PORT}`, e.code); if (e.code === 'EADDRINUSE' && a === '127.0.0.1') process.exit(1); setTimeout(() => s.listen(PORT, a), 5000); }); s.listen(PORT, a, () => console.log(`tower on http://${a}:${s.address().port}`)); };
 listen('127.0.0.1'); if (!env.MEISTERMOTO_LOCAL && cfg.address !== '127.0.0.1') listen(cfg.address);
 look(); poll(); history(); ground?.start(); holds?.start(); try { backup(); } catch (e) { console.error('backup', e.message); }
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { db.close(); process.exit(0); });
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { refresh.stop(); db.close(); process.exit(0); });

@@ -1,35 +1,58 @@
 const $=s=>document.querySelector(s), calm=matchMedia('(prefers-reduced-motion: reduce)');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
-const clock=m=>{m=((Math.floor(m)%1440)+1440)%1440;const h=Math.floor(m/60);return (h%12||12)+':'+String(m%60).padStart(2,'0')+(h<12?' AM':' PM')};
-const day=m=>new Date(day0+m*6e4).toLocaleDateString([],{weekday:'short'}), when=m=>m<0?day(m)+' '+clock(m):clock(m);
+// Flight arithmetic uses elapsed minutes from one fixed origin. Only labels and
+// calendar membership use the viewer's zone, including on 23- and 25-hour days.
+const day0=new Date().setHours(0,0,0,0), at=x=>(x-day0)/6e4, instant=m=>day0+Math.round(m*6e4);
+const zonePicker=$('#time-zone'), zoneKey='ctc.timeZone', deviceZone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
+const zones=new Set(['UTC',...(Intl.supportedValuesOf?.('timeZone')||['America/Los_Angeles','America/New_York','Asia/Tokyo','Australia/Sydney','Europe/London'])]);
+zones.add(deviceZone());
+zonePicker.add(new Option('Automatic',''));
+for(const zone of zones)zonePicker.add(new Option(zone.replaceAll('_',' '),zone));
+let timeZone, calendar, dialTime, weekday, today;
+function setZone(value){
+ const device=deviceZone();
+ zonePicker.value=zones.has(value)?value:'';
+ timeZone=zonePicker.value||device;
+ zonePicker.options[0].text='Automatic ('+device.replaceAll('_',' ')+')';
+ zonePicker.title='Time zone: '+zonePicker.selectedOptions[0].text;
+ $('#zone-name').textContent=(zonePicker.value?'':'Auto · ')+timeZone.split('/').pop().replaceAll('_',' ');
+ calendar=new Intl.DateTimeFormat('en-US',{timeZone,year:'numeric',month:'numeric',day:'numeric'});
+ dialTime=new Intl.DateTimeFormat('en-US',{timeZone,hour:'numeric',minute:'2-digit',hour12:true});
+ weekday=new Intl.DateTimeFormat([],{timeZone,weekday:'short'});
+}
+function readZone(){try{return localStorage.getItem(zoneKey)}catch{return null}}
+setZone(readZone());
+today=calendar.format(Date.now());
+const isToday=m=>calendar.format(instant(m))===today;
+const clock=m=>dialTime.format(instant(m)).replace(/\s/,' ');
+const day=m=>weekday.format(instant(m)), when=m=>isToday(m)?clock(m):day(m)+' '+clock(m);
 const WORD={air:'BUILDING',check:'CHECKS',line:'WAITING',hold:'NEEDS YOU',land:'LANDED',stop:'STOPPED'};
 const NOW={air:'Building',check:'In checks',line:'Waiting',hold:'Waiting for you',land:'Landed',stop:'Stopped'};
 const SAY={air:'building',check:'in checks',line:'waiting',hold:'needs you',land:'landed',stop:'stopped'};
-const midnight=()=>new Date().setHours(0,0,0,0);
-// every flight the tower knows about, and the machines it hears from. Times are minutes since midnight here.
+// every flight the tower knows about, and the machines it hears from.
 const raw=new Map(), P={}, GRACE=15; // due is the ETA now. Early and late are judged by the first one: more than 15 minutes before it, or past the time the tower counts as late
-let day0=midnight(),skew=0,F=[],by={},side={machines:[],fuel:[],dark:[],github:{ok:true}},linked=false,ready=false;
-let t=(Date.now()-day0)/6e4,sel={k:'home'},boardAll=false,view='tower',sig='';
+let skew=0,F=[],by={},side={machines:[],fuel:[],dark:[],github:{ok:true}},linked=false,ready=false;
+let t=at(Date.now()),sel={k:'home'},boardAll=false,view='tower',sig='';
 const phase=(f,at=t)=>{let r=null;for(const p of f.ph)if(p[0]<=at+.05)r=p;return r||f.ph[0]};
 let CLASH=[];const up=s=>!!s&&s[1]!=='land'&&s[1]!=='stop';
 const span=m=>{m=Math.max(0,Math.floor(m));return m<1?'under a minute':m<60?m+' min':m<1440?Math.floor(m/60)+' h'+(m%60?' '+m%60+' min':''):Math.floor(m/1440)+(m<2880?' day':' days')};
 const took=f=>{const m=phase(f)[0]-begun(f);return m<1?'1 min':span(m)};
 const aloft=f=>f.ph[0][0], begun=f=>(f.ph.find(p=>p[1]==='air')||f.ph[0])[0];
-const late=(f,s=phase(f))=>!!(f.late&&up(s)&&s[1]!=='hold'&&!f.stale&&t>f.late), gap=(f,s)=>f.first?Math.floor(f.first)-Math.floor(s[0]):null, over=(f,s)=>s[0]>f.late&&gap(f,s)<-GRACE;
+const late=(f,s=phase(f))=>!!(f.late!=null&&up(s)&&s[1]!=='hold'&&!f.stale&&t>f.late), gap=(f,s)=>f.first!=null?Math.floor(f.first)-Math.floor(s[0]):null, over=(f,s)=>f.late!=null&&s[0]>f.late&&gap(f,s)<-GRACE;
 const off=(f,s=phase(f))=>{const d=gap(f,s);return d===null?'':d>GRACE?span(d)+' early':over(f,s)?span(-d)+' late':'on time'};
 const arrival=(f,s=phase(f))=>{
  if(s[1]==='land'){const d=gap(f,s);return d===null?'Landed '+when(s[0]):(d>GRACE?'<span class="er">Early</span>':over(f,s)?'<span class="lt">Late</span>':'On time')+', landed '+when(s[0])}
  if(s[1]==='stop')return 'Stopped '+when(s[0]);if(s[1]==='hold')return 'Waiting for you, '+span(t-s[0]);
- return (late(f,s)?'<span class="lt">Late</span>, '+(f.due?'now ':''):'')+(f.due?'ETA '+when(f.due):f.first?'ETA not known':'ETA not known yet')};
+ return (late(f,s)?'<span class="lt">Late</span>, '+(f.due!=null?'now ':''):'')+(f.due!=null?'ETA '+when(f.due):f.first!=null?'ETA not known':'ETA not known yet')};
 const FROM={'this session':n=>`its last ${n} turns`,'this agent on this project':n=>`${n} past jobs by this agent on this project`,'this agent on any project':n=>`${n} past jobs by this agent`,'any agent':n=>`${n} past jobs by any agent`,'pull requests in this project':n=>`${n} past pull requests in this project`,'pull requests in any project':n=>`${n} past pull requests`};
 const same=(a,b)=>Math.floor(a)===Math.floor(b), firstly=f=>'The first ETA was '+when(f.first)+'.';
 const why=(f,s=phase(f))=>{
- if(s[1]==='hold')return f.first?'The clock stops while it waits for you.':'';if(s[1]==='stop')return '';
- if(s[1]==='land'){if(!f.first)return '';const o=off(f,s),d=gap(f,s);return (o==='on time'?'On time.':o[0].toUpperCase()+o.slice(1)+'.')+' '+firstly(f)+(o==='on time'&&d<-GRACE?' Work like this often takes that long.':'')}
- if(!f.first)return !f.ph.some(p=>p[1]==='air')&&f.on?'It gets an ETA when it takes off.':'There isn’t enough past work like this to go on yet.';
- const was=f.due&&same(f.due,f.first)?'':firstly(f)+' ';
- if(!f.due)return (late(f,s)?'It’s taking longer than most work like this. ':'')+was+'It has run longer than nearly all past work, so there’s nothing to judge it by.';
- return (late(f,s)?'It’s taking longer than most work like this. ':'')+was+(t>f.due?'Due any minute. ':f.slow&&!same(f.slow,f.due)?'About 5 in 6 like it are done by '+when(f.slow)+'. ':'')+'Based on '+(FROM[f.basis?.[0]]?.(f.basis[1])||'past work')+(was?' that ran at least this long':'')+'.'};
+ if(s[1]==='hold')return f.first!=null?'The clock stops while it waits for you.':'';if(s[1]==='stop')return '';
+ if(s[1]==='land'){if(f.first==null)return '';const o=off(f,s),d=gap(f,s);return (o==='on time'?'On time.':o[0].toUpperCase()+o.slice(1)+'.')+' '+firstly(f)+(o==='on time'&&d<-GRACE?' Work like this often takes that long.':'')}
+ if(f.first==null)return !f.ph.some(p=>p[1]==='air')&&f.on?'It gets an ETA when it takes off.':'There isn’t enough past work like this to go on yet.';
+ const was=f.due!=null&&same(f.due,f.first)?'':firstly(f)+' ';
+ if(f.due==null)return (late(f,s)?'It’s taking longer than most work like this. ':'')+was+'It has run longer than nearly all past work, so there’s nothing to judge it by.';
+ return (late(f,s)?'It’s taking longer than most work like this. ':'')+was+(t>f.due?'Due any minute. ':f.slow!=null&&!same(f.slow,f.due)?'About 5 in 6 like it are done by '+when(f.slow)+'. ':'')+'Based on '+(FROM[f.basis?.[0]]?.(f.basis[1])||'past work')+(was?' that ran at least this long':'')+'.'};
 const holding=()=>F.filter(f=>phase(f)[1]==='hold').sort((a,b)=>phase(a)[0]-phase(b)[0]);
 
 // ---- the scope. Three zones: building outside, waiting in the middle, checks inside, then the center.
@@ -84,10 +107,10 @@ function fit(n,jump){
 }
 const pad=()=>(11*aim+4)/R, inn=g=>ZONE[g][0]+pad()+(g===2?5/R:0), out=g=>ZONE[g][1]-pad()-(g?0:9/R), pace=g=>TAU/TURN[g], keep=(g,r)=>Math.max(inn(g),Math.min(out(g),r));
 function depth(o){
- const f=o.f,s=phase(f),a=begun(f),k=f.due?((s[1]==='hold'?s[0]:t)-a)/(f.due-a):1;o.in=Math.max(o.in||0,Math.min(1,k));return out(o.g)+(inn(o.g)-out(o.g))*o.in;
+ const f=o.f,s=phase(f),a=begun(f),k=f.due!=null?((s[1]==='hold'?s[0]:t)-a)/(f.due-a):1;o.in=Math.max(o.in||0,Math.min(1,k));return out(o.g)+(inn(o.g)-out(o.g))*o.in;
 }
 // with no ETA a plane keeps to the middle of its zone, or to one of a few lanes when the zone is too full for one circle
-const lanes=[0,0,0], goal=o=>keep(o.g,(o.f.first?depth(o):inn(o.g)+((o.lane||0)+.5)/(lanes[o.g]||1)*(out(o.g)-inn(o.g)))+(o.dr||0)/R);
+const lanes=[0,0,0], goal=o=>keep(o.g,(o.f.first!=null?depth(o):inn(o.g)+((o.lane||0)+.5)/(lanes[o.g]||1)*(out(o.g)-inn(o.g)))+(o.dr||0)/R);
 // planes in a zone turn together. Two that get close ease apart, and the rest slowly even out.
 function spread(dt,now){
  const D=33*aim;for(let g=0;g<3;g++){const A=[];for(const k in pl){const o=pl[k];if(!o.gone&&!o.out&&o.g===g&&o.wait!==0&&o.th!==null){o.v=o.u=0;A.push(o)}}
@@ -216,7 +239,7 @@ function elevation(f){
 }
 // each plane's label, like on a real radar: its callsign, the time it has left, and a thin line to the plane. They show while there's room for them all.
 // One that would cover another plane, a label or the words around the scope tries its other corners, then waits until one is clear.
-const leftOf=(f,s)=>f.stale?'Quiet':s[1]==='air'&&t-begun(f)<1?'Took off':!f.due?'':t>f.due-1?'Due now':span(f.due-t);
+const leftOf=(f,s)=>f.stale?'Quiet':s[1]==='air'&&t-begun(f)<1?'Took off':f.due==null?'':t>f.due-1?'Due now':span(f.due-t);
 function names(g,L,dt){
  const Z=zoom(),small=R<220,few=L.length<=(small?7:R<420?16:24),fs=(small?11.5:13)*Z,lh=fs*1.24,box=[...pills],hit=(a,b)=>a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3];
  const wide=innerWidth>1120;
@@ -227,7 +250,7 @@ function names(g,L,dt){
   if(o.lw?.[0]!==k){g.font=face2(600,fs);const a=g.measureText(f.cs).width;g.font=face2(500,fs*.94);o.lw=[k,Math.max(a,sub?g.measureText(sub).width:0)]}
   const w0=o.lw[1],ready=!f.stale&&!late(f,s)&&!groupOf(f.id),plain=ready&&/^[A-Z]{2} \d/.test(f.cs||'')&&!!f.on&&up(s);
   // Desktop radar labels only, while there is room for them, and never on an alert, a quiet plane or the selected flight's info card.
-  const data=[f.airspeed??'',f.linesChanged??''].join('|'),ik=wide&&few&&plain?['m',data,!!f.stale,!!f.late,!!groupOf(f.id),f.cs||'',f.name||'',f.on||''].join('|'):'';
+  const data=[f.airspeed??'',f.linesChanged??''].join('|'),ik=wide&&few&&plain?['m',data,!!f.stale,f.late!=null,!!groupOf(f.id),f.cs||'',f.name||'',f.on||''].join('|'):'';
   if(o.ik!==ik){o.ik=ik;o.it=ik&&(intv(f.airspeed)||lines(f))?[intv(f.airspeed)?fmt(f.airspeed)+' tok/s':'',lines(f)?fmt(f.linesChanged*10)+' ft':''].filter(Boolean).join(' · '):''}
   const mk=o.it+'|'+fs;if(o.mk!==mk){o.mk=mk;g.font=face2(500,fs*.82);o.iw=o.it?g.measureText(o.it).width:0}
   // A third line sits under the callsign and, when there is one, the ETA. Its box is the size of what is drawn, and no bigger.
@@ -268,7 +291,7 @@ const nm=k=>k?k.split('/').pop():'No repo', helpers=n=>n+(n>1?'\u00a0helpers':'\
 function head(){
  const a=F.filter(f=>up(phase(f))).length,h=holding(),M=side.machines,out=M.filter(m=>!m.heard),quiet=M.filter(m=>m.heard&&(m.quiet||!m.ok));
  $('#say').innerHTML=!ready?'<span>Reaching the tower.</span>':`<span>${a?a+' in the air.':'The sky is clear.'}</span> <span${h.length?' class="yo"':''}>${h.length?(h.length>1?h.length+' need you.':(h[0].p?esc(nm(h[0].p)):'1')+' needs you.'):'Nothing needs you.'}</span>`;
- const fresh=a?null:ended('land')[0],fly=F.filter(f=>up(phase(f))),lt=fly.filter(f=>late(f)).length,due=Math.max(...fly.map(f=>f.due||1e9)),tail=lt?` ${lt} running late.`:a&&due<1e9?due<=t?' The last one is due any minute.':` The last ETA is ${when(due).replace(' ','\u00a0')}.`:'';
+ const fresh=a?null:ended('land')[0],fly=F.filter(f=>up(phase(f))),lt=fly.filter(f=>late(f)).length,due=Math.max(...fly.map(f=>f.due??1e9)),tail=lt?` ${lt} running late.`:a&&due<1e9?due<=t?' The last one is due any minute.':` The last ETA is ${when(due).replace(' ','\u00a0')}.`:'';
  $('#sub').textContent=!ready?'':!linked?'The tower stopped answering. Trying again.':(quiet.length?list(quiet.map(m=>m.name))+(quiet.length>1?' have':' has')+' gone quiet.':out.length?`Watching ${M.length-out.length} of ${M.length} machines.`:!side.github.ok?'GitHub isn’t answering.':M.length===1?`Watching ${M[0].name}.`:`Watching all ${M.length}\u00a0machines.`)+(wall&&h.length?` ${h[0].cs} asks: “${short(phase(h[0])[2],140)}”`:tail||(!a&&fresh?` ${fresh.cs.replace(' ','\u00a0')} landed last, at ${when(phase(fresh)[0]).replace(' ','\u00a0')}.`:''));
  $('#stage').classList.toggle('lost',ready&&!linked);const nu=$('#n-up');nu.hidden=!a;nu.innerHTML=a+'<span class="vh"> in the air</span>';
  const lone=fly.filter(f=>!f.on).length; // its agent runs on a computer that isn't connected
@@ -286,8 +309,8 @@ const short=(s,n=26)=>s.length>n?s.slice(0,n-1).trimEnd()+'…':s;
 function card(f){
  const s=phase(f),k=f.ask||{},id=k.id||f.id;let c=cards.get(id);
  if(!c){
-  c=document.createElement('div');c.className='ask';c.at=s[0];c.can=k.can&&may;const qs=c.can?k.qs:[{text:s[2]}];cards.set(id,c);
-  c.innerHTML=`<div class="top"><p class="from">${esc(f.cs)}, ${esc(nm(f.p))}, waiting since ${when(s[0])}</p><h3>${esc(f.n)}</h3></div>${qs.map((x,i)=>c.can?`<fieldset data-i="${i}"><legend>${esc(x.text)}</legend>${x.options.map((o,j)=>`<label class="pickone"><input type="${x.multi?'checkbox':'radio'}" name="${esc(id)}-${i}" value="${j}"><span><b>${esc(o.label)}</b>${o.about?`<small>${esc(o.about)}</small>`:''}</span></label>`).join('')}${x.free?`<textarea rows="${x.options.length?1:3}" maxlength="4000" aria-label="Your own answer" placeholder="${x.options.length?'Or say it your way':'Your answer'}"></textarea>`:''}</fieldset>`:`<p class="q">${esc(x.text)}</p>`).join('')}<p class="note" role="status"></p><div class="acts"></div>`;
+  c=document.createElement('div');c.className='ask';c.can=k.can&&may;const qs=c.can?k.qs:[{text:s[2]}];cards.set(id,c);
+  c.innerHTML=`<div class="top"><p class="from"></p><h3>${esc(f.n)}</h3></div>${qs.map((x,i)=>c.can?`<fieldset data-i="${i}"><legend>${esc(x.text)}</legend>${x.options.map((o,j)=>`<label class="pickone"><input type="${x.multi?'checkbox':'radio'}" name="${esc(id)}-${i}" value="${j}"><span><b>${esc(o.label)}</b>${o.about?`<small>${esc(o.about)}</small>`:''}</span></label>`).join('')}${x.free?`<textarea rows="${x.options.length?1:3}" maxlength="4000" aria-label="Your own answer" placeholder="${x.options.length?'Or say it your way':'Your answer'}"></textarea>`:''}</fieldset>`:`<p class="q">${esc(x.text)}</p>`).join('')}<p class="note" role="status"></p><div class="acts"></div>`;
   const read=()=>[...c.querySelectorAll('fieldset')].map((b,i)=>{const pick=[...b.querySelectorAll('input:checked')].map(x=>+x.value),say=b.querySelector('textarea')?.value.trim()||'';return pick.length?{pick,as:pick.map(j=>qs[i].options[j].label).join(', ')}:say?{say,as:say}:null});
   // choosing one of its answers and writing your own are either-or
   c.oninput=e=>{const b=e.target.closest('fieldset');if(e.target.matches('textarea')){e.target.style.height='auto';e.target.style.height=e.target.scrollHeight+2+'px';if(e.target.value.trim())b.querySelectorAll('input:checked').forEach(x=>{x.checked=false})}else{const w=b.querySelector('textarea');if(w)w.value=''}c.error='';paint(c)};
@@ -295,6 +318,7 @@ function card(f){
    try{const r=await fetch('answer',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({flight:c.f.id,ask:id,answers:a.map(({pick,say})=>pick?{pick}:{say})})}),j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'The tower didn’t take it. Try again.');c.out=true}
    catch(e){c.busy=false;c.error=e instanceof TypeError?'The tower didn’t answer. Try again.':e.message}paint(c)};
  }
+ c.querySelector('.from').textContent=f.cs+', '+nm(f.p)+', waiting since '+when(s[0]);
  c.f=f;paint(c);return c;
 }
 function paint(c){
@@ -328,10 +352,10 @@ const file=p=>{const a=p.split('/');return a.slice(/^(page|index|route|layout|ma
 const topic=g=>g.up.length>1?`${NUM[g.up.length]||g.up.length} agents are changing ${g.part?'some of the same files':g.n>1?`the same ${g.n} files`:file(g.files[0])}`:`Working from an old version of ${g.n>1?g.n+' files':file(g.files[0])}`;
 const caution=g=>`<button type="button" class="it c" data-c="${esc(g.id)}"><b>${esc(topic(g))}</b><span>${esc(nm(g.p))}. ${esc(list([...g.up.slice(0,2).map(i=>'“'+short(by[i].n,40)+'”'),...(g.up.length>2?[g.up.length-2+' more']:[])]))}</span></button>`;
 const dot=p=>`<i class="dot" style="background:${P[p].c}"></i>`, item=(f,s,c)=>`<button type="button" class="it${c?' late':''}" data-f="${esc(f.id)}"><b>${esc(f.n)}</b><span><em>${esc(f.cs)}</em> ${s}</span></button>`;
-const ended=k=>F.filter(f=>phase(f)[1]===k&&phase(f)[0]>=0).sort((a,b)=>phase(b)[0]-phase(a)[0]);
+const ended=k=>F.filter(f=>phase(f)[1]===k&&isToday(phase(f)[0])).sort((a,b)=>phase(b)[0]-phase(a)[0]);
 const gone=f=>`<div>${back}<h2 class="big" tabindex="-1">${esc(f)}</h2><p class="why">It’s no longer on the board.</p></div>`;
 // ---- the terminal: a gate for each of GitHub's runners, the jobs waiting for one, and the last 24 hours
-let CREW=null;const at=x=>(x-day0)/6e4, brief=ms=>ms===null?'':ms<1000?'none':ms<6e4?Math.round(ms/1000)+' s':span(ms/6e4), about=ms=>brief(ms<6e4?ms:Math.round(ms/6e4)*6e4), many=(n,s)=>n+' '+s+(n===1?'':'s');
+let CREW=null;const brief=ms=>ms===null?'':ms<1000?'none':ms<6e4?Math.round(ms/1000)+' s':span(ms/6e4), about=ms=>brief(ms<6e4?ms:Math.round(ms/6e4)*6e4), many=(n,s)=>n+' '+s+(n===1?'':'s');
 const gdot=j=>`<i class="dot" style="background:${j.c||'#6d7784'}"></i>`, away=()=>CREW?.away||[], held=()=>CREW?[...CREW.crews.flatMap(g=>g.stands).filter(s=>s.state==='work'),...away()]:[];
 const conditions=()=>CREW?.weather||[], activeWeather=()=>conditions().filter(x=>x.active);
 const expiring=()=>CREW?.key==='ok'&&CREW.ends&&CREW.ends-Date.now()<14*864e5;
@@ -414,7 +438,7 @@ function drawTerminal(){
  fill($('#c-day'),c?.stats.length?`<h2>The last 24 hours${c.stats.some(s=>s.hours?.some(h=>h.wait))?' <span><i class="mk"></i>a job waited over a minute</span>':''}</h2><ul class="days">${c.stats.map(tallyOf).join('')}</ul>`:'');
  const wx=weatherView(),active=activeWeather(),care=c?.care.filter(q=>q.k!=='line'||!active.some(x=>x.kind==='queue'&&x.group===q.group)),k=worries()-active.length;
  const more=$('.wx-more')?.open,expanded=[...document.querySelectorAll('.wx details[open]')].map(d=>d.closest('[data-weather]').dataset.weather);
- $('#c-side').classList.toggle('quiet',!wx&&!k&&!L.length&&!c?.early?.length);fill($('#c-side'),c?`${wx}<div><h2>Needs attention${k?` <span>${k}</span>`:''}</h2>${k?(c.key==='bad'?'<div class="it c"><b>GitHub turned the runner key down</b><span>Open and missing gates can’t be shown until there’s a new one.</span></div>':expiring()?`<div class="it c"><b>The runner key runs out ${new Date(c.ends).toLocaleDateString([],{month:'long',day:'numeric'})}</b><span>After that, open and missing gates can’t be shown.</span></div>`:'')+care.slice(0,8).map(worry).join('')+(care.length>8?`<p class="calm">And ${care.length-8} more.</p>`:''):`<p class="calm">${active.length?'Nothing else':'Nothing'} right now.</p>`}</div><div><h2>Waiting for a gate${L.length?` <span>${L.length}</span>`:''}</h2>${L.length?L.slice(0,10).map(queued).join('')+(L.length>10?`<p class="calm">And ${L.length-10} more.</p>`:''):'<p class="calm">Every job has a gate.</p>'}</div>${c.early?.length?`<div id="c-early"><h2>Runs with no jobs yet <span>${c.early.length}</span></h2>${c.early.slice(0,5).map(early).join('')}${c.early.length>5?`<p class="calm">And ${c.early.length-5} more.</p>`:''}</div>`:''}`:'');
+ $('#c-side').classList.toggle('quiet',!wx&&!k&&!L.length&&!c?.early?.length);fill($('#c-side'),c?`${wx}<div><h2>Needs attention${k?` <span>${k}</span>`:''}</h2>${k?(c.key==='bad'?'<div class="it c"><b>GitHub turned the runner key down</b><span>Open and missing gates can’t be shown until there’s a new one.</span></div>':expiring()?`<div class="it c"><b>The runner key runs out ${new Date(c.ends).toLocaleDateString([],{timeZone,month:'long',day:'numeric'})}</b><span>After that, open and missing gates can’t be shown.</span></div>`:'')+care.slice(0,8).map(worry).join('')+(care.length>8?`<p class="calm">And ${care.length-8} more.</p>`:''):`<p class="calm">${active.length?'Nothing else':'Nothing'} right now.</p>`}</div><div><h2>Waiting for a gate${L.length?` <span>${L.length}</span>`:''}</h2>${L.length?L.slice(0,10).map(queued).join('')+(L.length>10?`<p class="calm">And ${L.length-10} more.</p>`:''):'<p class="calm">Every job has a gate.</p>'}</div>${c.early?.length?`<div id="c-early"><h2>Runs with no jobs yet <span>${c.early.length}</span></h2>${c.early.slice(0,5).map(early).join('')}${c.early.length>5?`<p class="calm">And ${c.early.length-5} more.</p>`:''}</div>`:''}`:'');
  if(more&&$('.wx-more'))$('.wx-more').open=true;
  for(const id of expanded){const d=$(`[data-weather="${CSS.escape(id)}"] details`);if(d)d.open=true}
 }
@@ -491,10 +515,11 @@ function afterHome(){
    `<li><button type="button" data-f="${esc(f.id)}">${sign(f)} ${esc(short(f.n,52))}</button><p>${afterPR(a)}</p>${body}</li>`
  ).join('')}</ul></div>`:'';
 }
-// Overnight failures and lost luggage can still be opened while the tower has yesterday's flight.
-function earlierLanding(id){
- const f=raw.get(id);if(!f?.after&&!hasLost(f))return;
- return {...f,ph:f.ph.map(([m,...s])=>[at(m),...s]),first:f.first&&at(f.first),late:f.late&&at(f.late),told:f.told?.map(([m,s])=>[at(m),s])};
+// Keep an open flight available if a zone change moves its landing to yesterday.
+function flightTimes(f){
+ return {...f,ph:f.ph.map(([m,...s])=>[at(m),...s]),
+  ...Object.fromEntries(['due','slow','first','late'].map(k=>[k,f[k]!=null?at(f[k]):null])),
+  told:f.told?.map(([m,s])=>[at(m),s])};
 }
 const afterFlight=f=>f.after?.length?`<div class="after"><h2>After landing</h2>${afterHelp}<ul>${f.after.map(a=>
  `<li><b>${afterPR(a)}</b>${a.sha?' · '+esc(a.sha.slice(0,7)):''}${afterLines(a,false)}</li>`).join('')}</ul></div>`:'';
@@ -675,7 +700,7 @@ function luggageDetails(f){
 const views={
 clash(id){const g=group(id);if(!g)return `<div>${back}<h2 class="big" tabindex="-1">All clear</h2><p class="why">They’re no longer in each other’s way.</p></div>`;
  const two=g.up.length>1,same=g.l.some(c=>c.same),old=g.l.filter(c=>c.kind==='under'),done=[...new Map(old.map(c=>[c.pr.k,c.pr])).values()].sort((a,b)=>b.at-a.at),it=g.n>1?'them':'it',v=g.l.every(c=>c.useful===true)?1:g.l.every(c=>c.useful===false)?0:null;
- return `<div>${back}<p class="calm">${dot(g.p)}${esc(nm(g.p))}</p><h2 class="big" tabindex="-1" style="margin-top:6px">${esc(topic(g))}</h2><p class="why">${two?(same?'They’re working in the same folder, so one can overwrite the other’s work.':'Each has its own copy. The one that lands second has to fit around the first, or it can undo it.'):`Another change to ${it} landed after this agent started, and it hasn’t picked that up yet.`}</p></div><div><h2>What you can do</h2><p class="calm">${two?(same?'Ask one of them to wait until the other is done.':'Let one land first, then ask the other to update before it lands.'):'Ask it to update before it lands.'} Nobody has been told, and nothing is on hold.</p></div><div><h2>In the air</h2>${g.up.map(i=>by[i]).sort((a,b)=>(a.due||1e9)-(b.due||1e9)).slice(0,5).map(f=>item(f,esc(phase(f)[3]||NOW[phase(f)[1]])+'. '+arrival(f)+'.')).join('')}${g.up.length>5?`<p class="calm">And ${g.up.length-5} more, marked on the scope.</p>`:''}</div>${done.length?`<div><h2>Already landed</h2><ul class="ld two">${done.slice(0,6).map(p=>`<li><time>${when((p.at-day0)/6e4)}</time>${link(p.u,p.n)}</li>`).join('')}</ul></div>`:''}<div><h2>${g.n>1?'Files':'File'}</h2><ul class="files">${g.files.slice(0,8).map(p=>`<li>${esc(p)}</li>`).join('')}</ul>${g.n>8?`<p class="calm">And ${g.n-8} more.</p>`:''}</div>${may?`<div><h2>Was this worth telling you?</h2><div class="tries">${[['Yes',1],['False alarm',0]].map(([w,n])=>`<button type="button" data-mark="${n}" aria-pressed="${v===n}">${w}</button>`).join('')}</div><p class="note calm" role="status">${markErr||(v===null?'':'Noted, and kept on record.')}</p></div>`:''}`},
+ return `<div>${back}<p class="calm">${dot(g.p)}${esc(nm(g.p))}</p><h2 class="big" tabindex="-1" style="margin-top:6px">${esc(topic(g))}</h2><p class="why">${two?(same?'They’re working in the same folder, so one can overwrite the other’s work.':'Each has its own copy. The one that lands second has to fit around the first, or it can undo it.'):`Another change to ${it} landed after this agent started, and it hasn’t picked that up yet.`}</p></div><div><h2>What you can do</h2><p class="calm">${two?(same?'Ask one of them to wait until the other is done.':'Let one land first, then ask the other to update before it lands.'):'Ask it to update before it lands.'} Nobody has been told, and nothing is on hold.</p></div><div><h2>In the air</h2>${g.up.map(i=>by[i]).sort((a,b)=>(a.due??1e9)-(b.due??1e9)).slice(0,5).map(f=>item(f,esc(phase(f)[3]||NOW[phase(f)[1]])+'. '+arrival(f)+'.')).join('')}${g.up.length>5?`<p class="calm">And ${g.up.length-5} more, marked on the scope.</p>`:''}</div>${done.length?`<div><h2>Already landed</h2><ul class="ld two">${done.slice(0,6).map(p=>`<li><time>${when((p.at-day0)/6e4)}</time>${link(p.u,p.n)}</li>`).join('')}</ul></div>`:''}<div><h2>${g.n>1?'Files':'File'}</h2><ul class="files">${g.files.slice(0,8).map(p=>`<li>${esc(p)}</li>`).join('')}</ul>${g.n>8?`<p class="calm">And ${g.n-8} more.</p>`:''}</div>${may?`<div><h2>Was this worth telling you?</h2><div class="tries">${[['Yes',1],['False alarm',0]].map(([w,n])=>`<button type="button" data-mark="${n}" aria-pressed="${v===n}">${w}</button>`).join('')}</div><p class="note calm" role="status">${markErr||(v===null?'':'Noted, and kept on record.')}</p></div>`:''}`},
 home(){
  const h=holding();
  const bad=F.filter(f=>phase(f)[3]&&up(phase(f)));
@@ -685,7 +710,7 @@ home(){
    (groups.length?`<div><h2>Careful <span>${groups.length}</span></h2><p class="hint">Changes that could conflict.</p>${groups.slice(0,4).map(caution).join('')}</div>`:'') +
    warnings() +
    (bad.length?`<div><h2>Stuck <span>${bad.length}</span></h2>${bad.slice(0,4).map(f=>item(f,esc(nm(f.p))+'. '+esc(phase(f)[2])+' '+when(phase(f)[0])+'.',1)).join('')}</div>`:'') +
-   (lt.length?`<div><h2>Running late <span>${lt.length}</span></h2>${lt.slice(0,4).map(f=>item(f,esc(nm(f.p))+'. Was due '+when(f.first)+(f.due?', now '+when(f.due):'')+'.',1)).join('')}</div>`:'') +
+   (lt.length?`<div><h2>Running late <span>${lt.length}</span></h2>${lt.slice(0,4).map(f=>item(f,esc(nm(f.p))+'. Was due '+when(f.first)+(f.due!=null?', now '+when(f.due):'')+'.',1)).join('')}</div>`:'') +
    lostLuggage() +
    (x.length?`<div><h2>Stopped today <span>${x.length}</span></h2>${x.slice(0,3).map(f=>item(f,esc(nm(f.p))+'. '+esc(phase(f)[2])+' at '+clock(phase(f)[0])+'.')).join('')}</div>`:'') +
    afterHome() +
@@ -696,7 +721,7 @@ home(){
    `</div>`
 },
 flight(id){
- const f=by[id]||earlierLanding(id);
+ const f=by[id]||(raw.has(id)&&flightTimes(raw.get(id)));
  if(!f)return gone('This flight');
  const s=phase(f);
  return `<div>${back}<p class="sign">${sign(f)}${also(f)}</p><p class="calm">${dot(f.p)}${esc(nm(f.p))}</p>` +
@@ -725,15 +750,15 @@ flight(id){
    ].sort((a,b)=>a[0]-b[0]).map(p=>`<li><time>${when(p[0])}</time><span>${esc(p[1])}</span></li>`).join('')}</ul></div>` +
    (opens(f)?`<p class="links">${link(f.u,'Open in '+VIA[f.via])}</p>`:'')
 },
-project(id){if(!P[id])return gone(nm(id));const a=F.filter(f=>f.p===id&&up(phase(f))).sort((a,b)=>rank(a)-rank(b)||(a.due||1e9)-(b.due||1e9)||aloft(a)-aloft(b)),l=ended('land').filter(f=>f.p===id);
+project(id){if(!P[id])return gone(nm(id));const a=F.filter(f=>f.p===id&&up(phase(f))).sort((a,b)=>rank(a)-rank(b)||(a.due??1e9)-(b.due??1e9)||aloft(a)-aloft(b)),l=ended('land').filter(f=>f.p===id);
  return `<div>${back}<h2 class="big" tabindex="-1">${dot(id)}${esc(nm(id))}</h2><p class="why">${a.length?(a.length===1?'One plane':a.length+' planes')+' in the air':'Nothing in the air'}${l.length?', '+l.length+' landed today':''}.</p></div>${groups.some(g=>g.p===id)?`<div>${groups.filter(g=>g.p===id).map(caution).join('')}</div>`:''}${a.length?`<div>${a.map(f=>item(f,esc((phase(f)[3]||NOW[phase(f)[1]]))+'. '+arrival(f)+'.',phase(f)[3]||late(f))).join('')}</div>`:''}${l.length?`<div><h2>Landed today</h2><ul class="ld">${l.slice(0,12).map(f=>`<li><time>${clock(phase(f)[0])}</time><button type="button" data-f="${esc(f.id)}">${esc(f.n)}</button><span${gap(f,phase(f))<-GRACE?' class="lt"':''}>${off(f)||'took '+took(f)}</span></li>`).join('')}</ul></div>`:''}`}};
 const panel=$('#panel'), turn=$('#turn'), narrow=()=>innerWidth<=1120;
-function fill(el,h){if(el.h===h)return;const d=el.contains(document.activeElement)&&document.activeElement.dataset,k=d&&['f','c','mark','go','cleanup'].find(k=>d[k]!==undefined),v=k&&d[k];el.innerHTML=el.h=h;if(k)el.querySelector(`[data-${k}="${CSS.escape(v)}"]`)?.focus({preventScroll:true})}
+function fill(el,h){if(el.h===h)return;const d=el.contains(document.activeElement)&&document.activeElement.dataset,k=d&&['f','c','mark','go','cleanup','refresh'].find(k=>d[k]!==undefined),v=k&&d[k];el.innerHTML=el.h=h;if(k)el.querySelector(`[data-${k}="${CSS.escape(v)}"]`)?.focus({preventScroll:true})}
 const [pTop,pAsk,pRest]=['part','','part'].map(c=>{const d=document.createElement('div');d.className=c;panel.append(d);return d});pAsk.innerHTML='<h2>Needs you</h2><div class="asks"></div><p class="calm">Nothing right now.</p>';
 function drawPanel(){
  const at=sel.k==='flight'&&by[sel.id]&&sel.id,[a,b]=views[sel.k](sel.id).split('<!--asks-->'),thin=narrow(),l=asked(),here=at?asked(at):thin?[]:l;
  drawBriefing();
- fill(pTop,b===undefined?sel.k==='home'?'':a:a);fill(pRest,b===undefined?sel.k==='home'?a:'':weatherHint(at)+b);
+ fill(pTop,b===undefined?sel.k==='home'?'':a:a);if(sel.k==='fuel')paintRefresh();fill(pRest,b===undefined?sel.k==='home'?a:'':weatherHint(at)+b);
  place(turn,thin?l.filter(c=>!here.includes(c)):[]);place(pAsk.children[1],here);pAsk.classList.toggle('alone',!!at);pAsk.hidden=at?!here.length:sel.k!=='home'||thin&&l.length>0;pAsk.children[2].hidden=l.length>0;
 }
 
@@ -758,7 +783,7 @@ const fuelIcon = (() => {
   ]);
   return app => marks.get(app) ?? marks.get('unknown');
 })();
-const on=m=>m<1440?when(m):day(m)+' '+clock(m), BAD=['empty','critical','low','short'], whole=n=>Math.floor(n).toLocaleString('en-US');
+const on=when, BAD=['empty','critical','low','short'], whole=n=>Math.floor(n).toLocaleString('en-US');
 const spare=k=>k.level==='empty'&&k.credits>=1, worst=k=>k.limits.find(l=>l.id===k.by);
 const trouble=k=>{const l=worst(k),of=l.name?` for ${l.name}`:'';return k.level==='empty'?`${k.name} is out of fuel${of}`:k.level==='short'?`${k.name} won’t last until it refills${of&&', '+of.slice(1)}`:`${k.name} is down to ${l.left}%${of}`};
 const outlook=l=>[l.dry?`Runs out about ${on(at(l.dry))} at this pace.`:'',l.resets?`Refills ${on(at(l.resets))}.`:''].filter(Boolean).join(' ');
@@ -766,20 +791,47 @@ const room=()=>innerWidth>=1440?6:innerWidth>=1280?4:innerWidth>1000?3:innerWidt
 const dial=k=>{const a=Math.PI*(1-k.left/100),x=Math.cos(a),y=Math.sin(a);return `<svg class="fuel-dial" width="34" height="21" viewBox="-17 -17 34 21" aria-hidden="true"><path class="rim" d="M-14 0A14 14 0 0 1 14 0"/>${k.left>=1?`<path class="lvl" d="M-14 0A14 14 0 0 1 ${(14*x).toFixed(1)} ${(-14*y).toFixed(1)}"/>`:''}<path class="pin" d="M0 0 ${(9.5*x).toFixed(1)} ${(-9.5*y).toFixed(1)}"/><circle r="2.2"/></svg>`};
 const fuelIconFor=(app,family)=>fuelIcon(app).replace('class="provider-mark"',`class="provider-mark${family?' provider-mark--'+family:''}"`);
 function gauges(){
- const el=$('#fuel'),n=room(),l=side.fuel.filter(k=>k.level);el.hidden=!l.length&&!side.copy;if(el.hidden)return;
+ const el=$('#fuel'),n=room(),l=side.fuel.filter(k=>k.level);el.hidden=!l.length&&!side.copy&&!side.refresh?.local&&!side.refresh?.reporters;if(el.hidden)return;
  const shown=l.slice(0,n);
  const h=shown.map(k=>{const match=/^Grok Build ([12])$/.exec(k.name);return `<span class="tank ${k.level}" title="${esc(k.name)}">${fuelIconFor(k.app,match?'grok':'')}${dial(k)}<b>${k.left}%</b>${match?`<sup>${match[1]}</sup>`:''}</span>`}).join('')+(l.length>n?`<span class="more">+${l.length-n}</span>`:'')||'<span class="tank">Fuel</span>';if(el.h!==h)el.innerHTML=el.h=h;
- el.setAttribute('aria-label','Fuel. '+(l.map(k=>`${k.name} ${k.left}% left`).join(', ')||'The usage record needs a backup'));el.setAttribute('aria-pressed',String(sel.k==='fuel'));
+ el.setAttribute('aria-label','Fuel. '+(l.map(k=>`${k.name} ${k.left}% left`).join(', ')||(side.copy?'The usage record needs a backup':'Check usage')));el.setAttribute('aria-pressed',String(sel.k==='fuel'));
 }
 const warnings=()=>{const l=side.fuel.filter(k=>BAD.includes(k.level));return l.length?`<div><h2>Low on fuel <span>${l.length}</span></h2><p class="hint">Subscriptions that are low or may run out early.</p>${l.slice(0,4).map(k=>`<button type="button" class="it c${k.level==='empty'?' out':''}" data-go="fuel"><b>${esc(trouble(k))}</b><span>${spare(k)?'Running on its credits. ':''}${outlook(worst(k))}</span></button>`).join('')}</div>`:''};
 const SPAN=m=>m===10080?'Week':m%1440===0?m/1440+' days':m%60===0?m/60+' hours':m+' min';
 // what a full plan is worth. The tower words it, so the page and /state say the same
-const worth=k=>k.worth?`<p class="worth">${esc(k.worth.text)}</p>${k.worth.notes.length?`<p class="calm">${esc(k.worth.notes.join(' '))}</p>`:''}`:'';
+const worthDate=x=>new Date(x).toLocaleDateString('en-US',{timeZone,month:'long',day:'numeric'});
+const worthText=w=>typeof w.text==='string'&&validDate(w.through)&&w.through>0?w.text.replace(/, through [A-Z][a-z]+ \d{1,2}\.$/,', through '+worthDate(w.through)+'.'):w.text;
+const worth=k=>k.worth?`<p class="worth">${esc(worthText(k.worth))}</p>${k.worth.notes.length?`<p class="calm">${esc(k.worth.notes.join(' '))}</p>`:''}`:'';
 const WORTH='A plan’s worth is what the same work would cost at API prices, without charges the plan doesn’t have. CTC prices the use in your logs, then divides that by the share of the bar it used up. A point is 1% of the bar. It isn’t a bill.';
-const date=x=>new Date(x).toLocaleDateString([],{month:'short',day:'numeric'});
+const date=x=>new Date(x).toLocaleDateString([],{timeZone,month:'short',day:'numeric'});
 const copied=c=>c?`<p class="hint copy">${c.failed?'The last backup of the usage record failed. '+(c.at?`The last good one is from ${date(c.at)}.`:'There’s no good one yet.'):`The usage record was last backed up ${date(c.at)}.`}</p>`:'';
-views.fuel=()=>{const l=side.fuel.filter(k=>k.level),x=side.fuel.filter(k=>!k.level);
- return `<div>${back}<h2 class="big" tabindex="-1">Fuel</h2><p class="why">What’s left of each subscription. Machines on the same account share a tank.</p>${side.fuel.some(k=>k.worth)?`<p class="hint">${WORTH}</p>`:''}${copied(side.copy)}</div>${l.map(k=>`<div class="tk"><h2>${fuelIconFor(k.app,/^grok/.test(k.app)?'grok':'')}${esc(k.name)}</h2>${k.limits.map(m=>`<div class="lim ${m.level||''}"><p><span>${esc((m.name?m.name+', ':'')+(m.name?SPAN(m.mins).toLowerCase():SPAN(m.mins)))}</span><b>${m.left}% left</b></p><div class="bar2" aria-hidden="true"><i style="width:${m.left}%"></i></div><p class="calm">${m.level==='empty'?'Empty. ':''}${outlook(m)||(m.left===100?'Full.':'')}${m.paced&&!m.dry?' It lasts at this pace.':''}</p></div>`).join('')}${k.credits>=1?`<p class="calm">${spare(k)?'Running on credits':'Credits in reserve'}: ${whole(k.credits)}.</p>`:''}${t-at(k.read)>30?`<p class="calm">Last read ${on(at(k.read))}.</p>`:''}${worth(k)}</div>`).join('')}${x.length||side.dark.length?`<div><h2>No reading</h2>${x.map(k=>`<p class="calm">${esc(k.name)}. Last read ${date(k.read)}. It has refilled since.</p>${worth(k)}`).join('')}${side.dark.length?`<p class="calm">${esc(list(side.dark))} ${side.dark.length>1?'don’t':'doesn’t'} say what’s left.</p>`:''}</div>`:''}`};
+let requesting=false, refreshError='';
+function paintRefresh(){
+ const button=$('[data-refresh]'),status=$('#usage-status'),r=side.refresh||{},busy=requesting||r.busy;
+ button.setAttribute('aria-disabled',String(busy||!linked));
+ button.setAttribute('aria-busy',String(!!busy));
+ const note=!linked?'Waiting for the tower.':refreshError||(busy?'Checking usage…':
+  !r.since?'Checks every 10 minutes.':r.failed?'Couldn’t check usage. Try again.':
+  r.missing?.length?'No fresh reading from '+list(r.missing)+'.':
+  r.reported===false?'Some machines have no new reading.':
+  !r.missing&&!r.reported?'No provider readings available.':'Usage checked.');
+ if(status.textContent!==note)status.textContent=note;
+}
+async function refreshUsage(){
+ if(requesting||side.refresh?.busy||!linked)return;
+ requesting=true;refreshError='';paintRefresh();
+ try{
+  const r=await fetch('refresh-usage',{method:'POST',headers:{'content-type':'application/json'},body:'{}',signal:AbortSignal.timeout(10000)});
+  if(!r.ok)throw Error();
+  const started=await r.json();
+  if(started.since>(side.refresh?.since||0))side.refresh={...side.refresh,...started};
+ }catch{refreshError='Couldn’t start the check. Try again.'}
+ finally{requesting=false;if(sel.k==='fuel')paintRefresh()}
+}
+const readAt=(ms,older)=>{const m=at(ms),age=t-m;return on(m)+(age>=(older?1:15)?` (${span(age)} ago)`:'')};
+const limitNote=(m,mixed,oldest,newest)=>{const mr=Number.isFinite(m.read)?m.read:oldest;return [m.level==='empty'?'Empty.':'',outlook(m)||(m.left===100?'Full.':''),m.paced&&!m.dry?'It lasts at this pace.':'',mixed?`Last read ${readAt(mr,mr<newest)}.`:''].filter(Boolean).join(' ')};
+views.fuel=()=>{const l=side.fuel.filter(k=>k.level),x=side.fuel.filter(k=>!k.level),dark=side.dark.filter(name=>!l.some(k=>k.name===name));
+ return `<div>${back}<h2 class="big" tabindex="-1">Fuel</h2><p class="why">What’s left of each subscription. Machines on the same account share a tank.</p><div class="usage-check"><button type="button" class="sec" data-refresh="usage" aria-describedby="usage-status">Refresh</button><p class="calm" role="status" id="usage-status"></p></div>${side.fuel.some(k=>k.worth)?`<p class="hint">${WORTH}</p>`:''}${copied(side.copy)}</div>${l.map(k=>{const reads=k.limits.map(m=>m.read).filter(Number.isFinite),oldest=reads.length?Math.min(...reads):k.read,newest=reads.length?Math.max(...reads):k.read,mixed=reads.length>1&&newest-oldest>=60e3;return `<div class="tk"><h2>${fuelIconFor(k.app,/^grok/.test(k.app)?'grok':'')}${esc(k.name)}</h2>${k.limits.map(m=>`<div class="lim ${m.level||''}"><p><span>${esc((m.name?m.name+', ':'')+(m.name?SPAN(m.mins).toLowerCase():SPAN(m.mins)))}</span><b>${m.left}% left</b></p><div class="bar2" aria-hidden="true"><i style="width:${m.left}%"></i></div><p class="calm">${limitNote(m,mixed,oldest,newest)}</p></div>`).join('')}${k.credits>=1?`<p class="calm">${spare(k)?'Running on credits':'Credits in reserve'}: ${whole(k.credits)}.</p>`:''}${mixed?'':`<p class="calm">Last read ${readAt(oldest)}.</p>`}${worth(k)}</div>`}).join('')}${x.length||dark.length?`<div><h2>No reading</h2>${x.map(k=>`<p class="calm">${esc(k.name)}. Last read ${date(k.read)}. It has refilled since.</p>${worth(k)}`).join('')}${dark.length?`<p class="calm">${esc(list(dark))} ${dark.length>1?'don’t':'doesn’t'} say what’s left.</p>`:''}</div>`:''}`};
 
 // ---- the board: split flaps, like an old departure board. The gates' signs use them too
 // A tile shows one letter. To change, its top half falls over the hinge again and again, through the letters in order, until the right one is up.
@@ -811,15 +863,15 @@ function swap(e,was,wait){
  x.getAnimations().forEach(a=>a.cancel());x.animate([{transform:'scaleY(0)'},{transform:'scaleY(1)'}],{...o,delay:wait+150,fill:'backwards',easing:'ease-out'})}
 const RANK={hold:0,check:2,air:3,line:4,stop:5,land:6}, rank=f=>phase(f)[3]||late(f)?1:RANK[phase(f)[1]];
 // the arrival time, and the few words under it
-const lands=(f,s)=>s[1]==='land'||s[1]==='stop'?s[0]:s[1]==='hold'?null:f.due||null;
-const note=(f,s)=>{const m=lands(f,s),d=m!==null&&m<0?' '+day(m):'';if(s[1]==='land')return (gap(f,s)===null?'Landed':arrival(f,s).split(',')[0]+', landed')+d;if(s[1]==='stop')return 'Stopped'+d;if(s[1]==='hold')return 'Waiting for '+span(t-s[0]);return late(f,s)?'<span class="lt">Late</span>, was '+when(f.first):f.due?'ETA'+d:f.first?'ETA not known':'ETA not known yet'};
+const lands=(f,s)=>s[1]==='land'||s[1]==='stop'?s[0]:s[1]==='hold'?null:f.due??null;
+const note=(f,s)=>{const m=lands(f,s),d=m!==null&&!isToday(m)?' '+day(m):'';if(s[1]==='land')return (gap(f,s)===null?'Landed':arrival(f,s).split(',')[0]+', landed')+d;if(s[1]==='stop')return 'Stopped'+d;if(s[1]==='hold')return 'Waiting for '+span(t-s[0]);return late(f,s)?'<span class="lt">Late</span>, was '+when(f.first):f.due!=null?'ETA'+d:f.first!=null?'ETA not known':'ETA not known yet'};
 const few=f=>{const l=prs(f);return l.slice(0,2).join(', ')+(l.length>2?' +'+(l.length-2):'')};
 const tx=c=>`<span class="tx ${c}"><span></span></span>`, spoken='<span class="vh"></span>';
 function newRow(f){const r=document.createElement('tr');r.dataset.f=f.id;
  r.innerHTML=`<td><b class="vh"></b>${tiles(Math.max(7,f.cs.length))}${tx('pr')}</td><td>${tx('job')}</td><td>${tx('pj')}</td><td>${tx('by')}${tx('on')}</td><td>${spoken}${tiles(9)}</td><td>${spoken}${tiles(8)}<span aria-hidden="true">${tx('nt')}</span></td>`;
  r.w=[...r.querySelectorAll('.flap')].map(w=>[...w.children]);r.w.flat().forEach(s=>{s.c=s.to=' ';s.k=s.tk='';face(s,' ','')});r.x=[...r.querySelectorAll('.tx')];r.v=[...r.querySelectorAll('.vh')];return r}
 function drawBoard(){
- const l=F.filter(f=>{const s=phase(f);return up(s)||s[0]>=0&&(boardAll||t-s[0]<60)}).sort((a,b)=>{const x=phase(a),y=phase(b);return rank(a)-rank(b)||(up(x)?(a.due||1e9)-(b.due||1e9)||aloft(a)-aloft(b):y[0]-x[0])});
+ const l=F.filter(f=>{const s=phase(f);return up(s)||isToday(s[0])&&(boardAll||t-s[0]<60)}).sort((a,b)=>{const x=phase(a),y=phase(b);return rank(a)-rank(b)||(up(x)?(a.due??1e9)-(b.due??1e9)||aloft(a)-aloft(b):y[0]-x[0])});
  const body=$('#rows'),old=[...body.children],still=calm.matches,moved=old.length!==l.length||l.some((f,i)=>old[i].dataset.f!==f.id),on=document.activeElement;
  // what each place on the board shows now. A row that lands in a new place turns over from that, so the board changes where it stands
  const was=moved&&!still?old.map(r=>({r,w:r.w.map(w=>w.map(s=>[s.c,s.k])),x:r.x.map(e=>e.firstChild.textContent)})):[];
@@ -840,11 +892,12 @@ function drawBoard(){
 const briefing=$('#briefing'), briefKey='ctc.briefing.v1';
 let report, marker, firstVisit=false, localOnly=false, alertsUnavailable=false;
 const briefNow=()=>Date.now()+skew;
+const validDate=ms=>Number.isFinite(ms)&&Number.isFinite(new Date(ms).getTime());
 function readMarker(){
  try{
   const v=JSON.parse(localStorage.getItem(briefKey));
-  if(v?.origin===report.origin&&Number.isSafeInteger(v.seq)&&v.seq>=0&&Number.isFinite(v.at)&&Array.isArray(v.snoozed)){
-   const snoozed=v.snoozed.filter(x=>Number.isSafeInteger(x?.seq)&&Number.isFinite(x.until)).slice(-64).map(({seq,until})=>({seq,until}));
+  if(v?.origin===report.origin&&Number.isSafeInteger(v.seq)&&v.seq>=0&&validDate(v.at)&&Array.isArray(v.snoozed)){
+   const snoozed=v.snoozed.filter(x=>Number.isSafeInteger(x?.seq)&&validDate(x.until)).slice(-64).map(({seq,until})=>({seq,until}));
    return {origin:v.origin,seq:v.seq,at:v.at,snoozed,notify:v.notify===true};
   }
  }catch{localOnly=true}
@@ -888,7 +941,7 @@ const briefKind={question:'Question',permission:'Permission prompt',stuck:'Check
  deploy:'Deployment failed',revert:'Merge reverted',retry:'Repeated failures',bag:'Lost luggage (local changes or unused folders)',failure:'Shared failure',
  queue:'Shared queue',provider:'Provider incident',land:'Landed',stop:'Stopped'};
 const briefAsk=x=>x.kind==='question'||x.kind==='permission';
-const briefTime=ms=>new Date(ms).toLocaleString([],{...(ms<day0?{month:'short',day:'numeric'}:{}),hour:'numeric',minute:'2-digit'});
+const briefTime=(ms,withDate=false)=>!validDate(ms)?'':new Date(ms).toLocaleString([],{timeZone,...(withDate||calendar.format(ms)!==today?{month:'short',day:'numeric'}:{}),hour:'numeric',minute:'2-digit'});
 const briefWeather=x=>x.w&&conditions().find(w=>w.id===x.w);
 function briefLabel(x,summary=false){
  if(summary&&briefing.open&&x.kind==='bag')return 'Lost luggage';
@@ -1008,90 +1061,215 @@ briefing.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&briefing.open){briefing.open=false;briefing.querySelector('summary').focus();e.stopPropagation()}
 });
 
-// ---- radio: browser-native audio for Emergent.FM. Nothing is fetched until Play.
+// ---- radio: browser-native audio for verified official Emergent.FM live stations. Nothing is fetched until Play.
 function radio(){
- const box=$('#radio'),toggle=$('#radio-toggle'),panel=$('#radio-panel'),play=$('#radio-play'),volume=$('#radio-volume'),level=$('#radio-level'),status=$('#radio-status'),closeButton=box&&box.querySelector('.radio-close');
- if(!box||!toggle||!panel||!play||!volume||!status)return;
- const STREAM='https://stream.emergent.fm/stream',SAVED='ctc.radio.volume',WAIT=20000;
- let audio=null,id=0,pending=false,playing=false,connected=false,text='',flashTimer,deadline,waiting;
- const paint=()=>{
-  box.dataset.state=pending?'loading':playing?'playing':text?'error':'idle';
-  play.textContent=pending||playing?'Stop':text?'Retry':'Play';
-  toggle.setAttribute('aria-expanded',String(!panel.hidden));status.textContent=text;
-  if(level)level.textContent=volume.value+'%';
- };
- const clearFlash=()=>{clearTimeout(flashTimer);flashTimer=undefined};
- const clearDeadline=()=>{clearTimeout(deadline);deadline=undefined};
- const clearText=()=>{if(text){text='';paint()}};
- // A playing stream gets a short status message; a failed or connecting one keeps its status until state changes.
- const flash=()=>{clearFlash();if(!playing)return;flashTimer=setTimeout(()=>{flashTimer=undefined;if(playing&&!waiting)clearText()},4000)};
- const release=()=>{
-  id++;clearFlash();clearDeadline();const a=audio;audio=null;pending=playing=connected=waiting=false;
-  if(a){try{a.pause();if(a.removeAttribute)a.removeAttribute('src');a.load()}catch{}}
- };
- const stop=(msg='')=>{release();text=msg;paint()};
- const start=()=>{
-  if(pending||playing)return;
-  clearFlash();clearDeadline();const own=++id;
-  pending=true;connected=false;waiting=false;text='Connecting…';paint();
-  const arm=delay=>{clearDeadline();deadline=setTimeout(()=>{
-   deadline=undefined;if(own===id&&(pending||waiting))stop(pending?'The stream didn’t answer. Try again.':'Buffering timed out. Try again.');
-  },delay)};
-  if(typeof navigator!=='undefined'&&navigator.onLine===false){release();text='You’re offline. Try again.';paint();return}
-  arm(WAIT);
+ const box=$('#radio'),toggle=$('#radio-toggle'),panel=$('#radio-panel'),play=$('#radio-play'),volume=$('#radio-volume'),level=$('#radio-level'),status=$('#radio-status'),closeButton=$('#radio-close'),mute=$('#radio-mute'),preset=$('#radio-preset'),stationEl=$('#radio-station'),noteEl=$('#radio-note'),meter=$('#radio-meter'),slots=$('#radio-stations'),actionPath=$('#radio-action'),playLabel=play&&play.querySelector('span'),waves=$('#radio-waves'),hint=$('#radio-hint');
+ if(!box||!toggle||!panel||!play||!volume||!status||!slots)return;
+ const STATIONS=Object.freeze([
+  Object.freeze({id:'lofi',name:'Lo-fi hip hop',note:'Warm keys and laid-back beats.',url:'https://stream.emergent.fm/stream'}),
+  Object.freeze({id:'chillhop',name:'Chillhop',note:'Jazz textures and an easy groove.',url:'https://stream.emergent.fm/chillhop'}),
+  Object.freeze({id:'chillstep',name:'Chillstep and downtempo',note:'Slow electronic rhythms.',url:'https://stream.emergent.fm/chillstep'}),
+  Object.freeze({id:'ambient',name:'Ambient',note:'Open space and long, quiet tones.',url:'https://stream.emergent.fm/ambient'}),
+  Object.freeze({id:'piano',name:'Neoclassical piano',note:'Instrumental piano for focused work.',url:'https://stream.emergent.fm/piano'}),
+  Object.freeze({id:'christmas',name:'Christmas lo-fi',note:'Seasonal lo-fi beats.',url:'https://stream.emergent.fm/christmas'})
+ ]);
+ const SAVED='ctc.radio.v1',LEGACY_VOLUME='ctc.radio.volume',WAIT=20000;
+ const PATHS={Play:'M3 2Q3 0 5 1L15 7Q16 8 15 9L5 15Q3 16 3 14Z',Stop:'M2 2H14V14H2Z',Retry:'M2 8A6 6 0 1 0 4 3.5L2 1.5V7H7.5L5.5 5A4 4 0 1 1 4 8Z'};
+ const SPECTRUM=[2,3,4,7,6,4,5,7,9,6,5,3,4,5,3,2,3,4,6,4,3,2,4,5,4,3,4,7,8,6,5,4,2,3,4,6,5,3,2,4,6,8,7,5,4,6,5,3,2,4,3,2];
+ const pad2=n=>String(n).padStart(2,'0');
+ const clampVol=v=>{const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(100,Math.round(n))):null};
+ const validVol=v=>{if(typeof v==='number')return Number.isFinite(v)&&v>=0&&v<=100?Math.round(v):null;if(typeof v==='string'&&v.trim()!==''){const n=Number(v);return Number.isFinite(n)&&n>=0&&n<=100?Math.round(n):null}return null};
+ let audio=null,attempt=0,index=0,unmuted=30,pending=false,playing=false,connected=false,waiting=false,errorMsg='',deadline;
+ const readSaved=()=>{
+  let loaded=false;
   try{
-   const a=audio=new Audio();a.preload='none';
-   try{a.volume=Math.max(0,Math.min(100,Math.round(Number(volume.value)||0)))/100}catch{try{a.volume=0.3}catch{}}
-   // Bind this attempt to its own element so late events or rejections can't touch a newer one.
-   for(const kind of ['playing','waiting','stalled','error','ended'])a.addEventListener(kind,()=>{
-    if(a!==audio||own!==id)return;
-    if(kind==='playing'){
-     pending=false;playing=connected=true;waiting=false;clearDeadline();text='Playing Emergent.FM.';paint();flash();
-    }else if(kind==='waiting'||kind==='stalled'){
-     // The first stall starts one bounded wait, independent of the short playing status flash.
-     // Repeated stalls don't move the deadline or the status, and the flash timer cannot clear it.
-     if(waiting)return;waiting=true;clearFlash();text=connected?'Buffering…':'Still connecting…';paint();if(!deadline)arm(WAIT);
-    }else if(kind==='error'){if(connected||pending||playing)stop('The stream stopped. Try again.')}
-    else stop('The stream ended. Try again.');
-   });
-   a.src=STREAM;
-   const p=a.play();if(p&&p.catch)p.catch(()=>{if(a===audio&&own===id)stop('Couldn’t start the stream. Try again.')});
-  }catch{stop('Couldn’t start the stream. Try again.')}
+   const raw=localStorage.getItem(SAVED);
+   if(raw){
+    const s=JSON.parse(raw);
+    if(s&&typeof s==='object'){
+     const found=typeof s.station==='string'?STATIONS.findIndex(x=>x.id===s.station):-1;
+     if(found>=0)index=found;
+     const v=validVol(s.volume);
+     if(v!==null)volume.value=String(v);
+     const u=validVol(s.unmuted);
+     if(u!==null&&u>0)unmuted=u;
+     else if(v!==null&&v>0)unmuted=v;
+     loaded=true;
+    }
+   }
+  }catch{}
+  if(!loaded){
+   try{
+    const legacy=localStorage.getItem(LEGACY_VOLUME),v=validVol(legacy);
+    if(v!==null){volume.value=String(v);if(v>0)unmuted=v}
+   }catch{}
+  }
  };
- const close=focus=>{panel.hidden=true;toggle.setAttribute('aria-expanded','false');if(focus)toggle.focus({preventScroll:true})};
- toggle.addEventListener('click',()=>{if(panel.hidden){panel.hidden=false;paint()}else close(false)});
- if(closeButton)closeButton.addEventListener('click',()=>close(true));
+ const save=()=>{
+  const v=clampVol(volume.value)??30;
+  try{localStorage.setItem(SAVED,JSON.stringify({station:STATIONS[index].id,volume:v,unmuted}))}catch{}
+ };
+ readSaved();
+ slots.innerHTML=STATIONS.map((s,i)=>`<label><input type="radio" name="radio-station" value="${esc(s.id)}"${i===index?' checked':''}><span class="radio-num" aria-hidden="true">${pad2(i+1)}</span><span class="radio-ch-name">${esc(s.name)}</span><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="m3 9 4 4 8-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></label>`).join('');
+ if(meter)meter.innerHTML=SPECTRUM.map((h,i)=>`<i style="--peak:${h*4-1}px;--phase:-${(i*97)%1700}ms"></i>`).join('');
+ const paintVolume=()=>{
+  const n=clampVol(volume.value)??30;
+  if(n>0)unmuted=n;
+  volume.style.setProperty('--level',n+'%');
+  volume.setAttribute('aria-valuetext',n+'%');
+  if(level)level.textContent=n+'%';
+  if(mute){
+   const label=n?'Mute':'Unmute';
+   mute.title=label;mute.setAttribute('aria-label',label);mute.setAttribute('aria-pressed',String(n===0));
+  }
+  if(waves)waves.setAttribute('d',n?(n>50?'M17 4Q24 11 17 18 ':'')+'M14.5 7Q18.5 11 14.5 15':'M15 9l5 5m0-5-5 5');
+ };
+ const paint=()=>{
+  const station=STATIONS[index];
+  const state=pending?'loading':playing?'playing':errorMsg?'error':'idle';
+  const statusWord=pending?'Connecting…':playing?(waiting?'Buffering…':'Playing'):errorMsg?'Offline':'Stopped';
+  const action=pending||playing?'Stop':errorMsg?'Retry':'Play';
+  const note=pending?(waiting?'Still connecting…':'Tuning in…'):playing?(waiting?'Buffering…':station.note):errorMsg||station.note;
+  box.dataset.state=state;
+  if(playing&&waiting)box.dataset.buffering='true';else delete box.dataset.buffering;
+  toggle.setAttribute('aria-expanded',String(!panel.hidden));
+  const desc=`Emergent.FM radio · ${station.name} · ${statusWord}`;
+  toggle.setAttribute('aria-label',desc);
+  toggle.title=`Radio · ${station.name} · ${statusWord}`;
+  if(preset)preset.textContent='Station '+pad2(index+1);
+  if(stationEl)stationEl.textContent=station.name;
+  status.textContent=statusWord;
+  if(noteEl)noteEl.textContent=note;
+  if(actionPath)actionPath.setAttribute('d',PATHS[action]);
+  if(playLabel)playLabel.textContent=action;else play.textContent=action;
+  if(hint)hint.textContent='↑ ↓ Select · Enter to '+action.toLowerCase();
+  const checked=slots.querySelector(`input[value="${station.id}"]`);
+  if(checked&&!checked.checked)checked.checked=true;
+ };
+ const clearDeadline=()=>{clearTimeout(deadline);deadline=undefined};
+ const unload=()=>{
+  const had=pending||playing;
+  attempt++;clearDeadline();pending=playing=connected=waiting=false;
+  if(!audio||(!had&&!audio.src))return;
+  try{
+   audio.pause();
+   if(audio.removeAttribute)audio.removeAttribute('src');else audio.src='';
+   audio.load();
+  }catch{}
+ };
+ const stop=(msg='')=>{unload();errorMsg=msg;paint()};
+ const arm=(own,delay)=>{
+  clearDeadline();
+  deadline=setTimeout(()=>{
+   deadline=undefined;
+   if(own===attempt&&(pending||waiting))stop(pending?'Connection timed out. Retry or pick another station.':'Buffering timed out. Retry or pick another station.');
+  },delay);
+ };
+ const ensureAudio=()=>{
+  if(audio)return audio;
+  const a=audio=new Audio();
+  a.preload='none';
+  for(const kind of ['playing','waiting','stalled','error','ended','pause'])a.addEventListener(kind,()=>{
+   if(a!==audio||!(pending||playing))return;
+   if(kind==='playing'){
+    pending=false;playing=connected=true;waiting=false;errorMsg='';clearDeadline();paint();
+   }else if(kind==='waiting'||kind==='stalled'){
+    if(waiting)return;
+    waiting=true;paint();if(!deadline)arm(attempt,WAIT);
+   }else if(kind==='pause'){
+    if(!a.ended&&a.paused&&playing)stop();
+   }else if(kind==='error'){
+    stop(connected?'Stream stopped. Retry or pick another station.':'Can’t connect. Retry or pick another station.');
+   }else if(kind==='ended'){
+    stop('Stream ended. Retry or pick another station.');
+   }
+  });
+  return a;
+ };
+ const start=()=>{
+  const station=STATIONS[index];
+  if(!station)return;
+  unload();
+  errorMsg='';
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){errorMsg='You’re offline. Retry or pick another station.';paint();return}
+  const own=attempt;
+  pending=true;connected=false;waiting=false;paint();
+  arm(own,WAIT);
+  try{
+   const a=ensureAudio(),n=clampVol(volume.value)??30;
+   try{a.volume=n/100}catch{try{a.volume=0.3}catch{}}
+   a.src=station.url;
+   const p=a.play();
+   if(p&&p.catch)p.catch(()=>{if(own===attempt&&(pending||playing))stop('Couldn’t start playback. Retry or pick another station.')});
+  }catch{stop('Couldn’t start playback. Retry or pick another station.')}
+ };
+ const fitPanel=()=>{
+  const h=document.querySelector('header')?.getBoundingClientRect().bottom||62;
+  panel.style.maxHeight=Math.max(180,innerHeight-h-18)+'px';
+ };
+ const setOpen=(open,focus=true)=>{
+  panel.hidden=!open;paint();
+  if(open){
+   fitPanel();panel.scrollTop=0;
+   if(focus)play.focus({preventScroll:true});
+  }else if(focus)toggle.focus({preventScroll:true});
+ };
+ toggle.addEventListener('click',()=>setOpen(panel.hidden));
+ if(closeButton)closeButton.addEventListener('click',()=>setOpen(false,true));
  play.addEventListener('click',()=>{if(pending||playing)stop();else start()});
- const levelChanged=()=>{
-  const raw=Number(volume.value),n=Number.isFinite(raw)?Math.max(0,Math.round(raw))||0:0;
-  // A vendor slider can reject writes. Keep playing at its current level; storage is optional too.
-  if(audio)try{audio.volume=n/100}catch{}
-  try{localStorage.setItem(SAVED,String(n))}catch{}
-  paint();
+ const selectStation=nextIndex=>{
+  if(!STATIONS[nextIndex]||nextIndex===index)return;
+  const active=pending||playing;
+  index=nextIndex;save();
+  if(active)start();else{errorMsg='';paint()}
  };
- volume.addEventListener('input',levelChanged);volume.addEventListener('change',levelChanged);
- try{
-  const saved=localStorage.getItem(SAVED),n=Number(saved);
-  if(saved!==null&&saved!==''&&Number.isFinite(n)&&n>=0&&n<=100)volume.value=String(Math.round(n));
- }catch{}
- document.addEventListener('click',e=>{if(!panel.hidden&&!box.contains(e.target))close(false)});
- box.addEventListener('keydown',e=>{if(e.key==='Escape'&&!panel.hidden){e.preventDefault();e.stopPropagation();close(true)}});
- addEventListener('pagehide',()=>{if(audio)stop()});
- addEventListener('offline',()=>{if(audio)stop('You’re offline. Try again.')});
- paint();
+ slots.addEventListener('change',e=>{
+  const next=STATIONS.findIndex(s=>s.id===e.target.value);
+  if(next>=0)selectStation(next);
+ });
+ slots.addEventListener('keydown',e=>{
+  if(e.key==='Enter'){e.preventDefault();if(!e.repeat)play.click();return}
+  if(e.key==='Home'||e.key==='End'){
+   e.preventDefault();
+   const inputs=slots.querySelectorAll('input[type="radio"]');
+   const dest=inputs[e.key==='Home'?0:inputs.length-1];
+   if(dest){dest.focus();dest.click()}
+  }
+ });
+ const levelChanged=()=>{
+  const n=clampVol(volume.value)??0;
+  volume.value=String(n);
+  if(audio)try{audio.volume=n/100}catch{}
+  paintVolume();save();
+ };
+ volume.addEventListener('input',levelChanged);
+ volume.addEventListener('change',levelChanged);
+ if(mute)mute.addEventListener('click',()=>{
+  const n=clampVol(volume.value)??0;
+  volume.value=String(n>0?0:unmuted||30);
+  levelChanged();
+ });
+ document.addEventListener('pointerdown',e=>{if(!panel.hidden&&!box.contains(e.target))setOpen(false,false)});
+ document.addEventListener('focusin',e=>{if(!panel.hidden&&!box.contains(e.target))setOpen(false,false)});
+ document.addEventListener('keydown',e=>{if(!panel.hidden&&e.key==='Escape'){e.preventDefault();e.stopPropagation();setOpen(false,true)}},true);
+ addEventListener('resize',()=>{if(!panel.hidden)fitPanel()});
+ addEventListener('pagehide',()=>{if(pending||playing||audio)stop()});
+ addEventListener('offline',()=>{if(pending||playing)stop('You’re offline. Retry or pick another station.')});
+ paintVolume();paint();
 }
 // ---- live
 function take(m){
  skew=m.now-Date.now();if('may' in m)may=m.may;if(m.v){if(!seen)seen=m.v;else if(seen!==m.v&&![...cards.values()].some(c=>c.busy||c.querySelector('input:checked')||c.querySelector('textarea')?.value))return void location.reload()}if(m.all)raw.clear();for(const f of m.flights||[])raw.set(f.id,f);for(const k of m.gone||[])raw.delete(k);
- if(m.machines)side={machines:m.machines,fuel:m.fuel||[],dark:m.dark||[],copy:m.copy,github:m.github};const snapshot=!linked||m.all;linked=true;ready=true;if(m.clashes)CLASH=m.clashes;if('crew' in m)CREW=m.crew;if(snapshot||m.flights||m.gone)load();else if(m.clashes)regroup();
+ if(m.refresh?.since&&m.refresh.since!==side.refresh?.since)refreshError='';
+ if(m.machines)side={refresh:m.refresh,machines:m.machines,fuel:m.fuel||[],dark:m.dark||[],copy:m.copy,github:m.github};const snapshot=!linked||m.all;linked=true;ready=true;if(m.clashes)CLASH=m.clashes;if('crew' in m)CREW=m.crew;if(snapshot||m.flights||m.gone)load();else if(m.clashes)regroup();
  if(m.flights)reconcileCleanup(m.flights);
  takeBriefing(m);
  if(!snapshot&&m.flights)touchdown();
  tick(0,snapshot?'jump':true);
 }
 function load(){
- day0=midnight();t=(Date.now()+skew-day0)/6e4;
- F=[...raw.values()].map(f=>({...f,ph:f.ph.map(p=>[(p[0]-day0)/6e4,...p.slice(1)]),...Object.fromEntries(['due','slow','first','late'].map(k=>[k,f[k]?(f[k]-day0)/6e4:null])),told:f.told?.map(a=>[(a[0]-day0)/6e4,a[1]])})).filter(f=>{P[f.p]={n:nm(f.p),c:f.c};const s=f.ph.at(-1);return up(s)||s[0]>=0});by=Object.fromEntries(F.map(f=>[f.id,f]));
+ t=at(Date.now()+skew);today=calendar.format(instant(t));
+ F=[...raw.values()].map(flightTimes).filter(f=>{P[f.p]={n:nm(f.p),c:f.c};const s=f.ph.at(-1);return up(s)||isToday(s[0])});by=Object.fromEntries(F.map(f=>[f.id,f]));
  if(sel.k==='project'&&!P[sel.id])P[sel.id]={n:nm(sel.id),c:'#9fb0c3'};
  regroup();
 }
@@ -1101,19 +1279,41 @@ const drop=()=>{if(linked||!ready){linked=false;tick(0,true)}};
 // ---- time
 function tick(dt,force){
  if(force==='jump'||view!=='tower'||calm.matches||!linked)pulse.k=99;
- {const c=clock(t),x=c+Math.floor(t*60%60),e=$('#clock');if(e.h!==x){e.h=x;const [m,z]=c.split(' ');const cell=x=>x.replace(/\d/g,'<i>$&</i>');e.innerHTML=`${cell(m)}<small aria-hidden="true">:${cell(String(Math.floor((t%1+1)%1*60)).padStart(2,'0'))}</small>\u00a0${z}`}}
- const s=Math.floor(t)+F.map(f=>f.id+phase(f)[1]+phase(f)[2]+f.stale+f.due+f.cs+(f.links||[]).length+JSON.stringify([f.airspeed??null,f.linesChanged??null,f.speedReason??null,f.speedBasis??null])+(f.help||0)+(f.ask?f.ask.id+JSON.stringify(f.ask.sent||0):'')).join()+JSON.stringify([sel,CLASH,markErr,boardAll,linked,narrow(),room(),side.machines.map(m=>[m.heard>0,m.quiet,m.ok,m.cant]),side.github.ok,side.fuel,side.dark,side.copy,view==='terminal'?CREW:[worries(),!CREW,sel.k==='flight'&&serving(sel.id)]]);
+ const second=Math.floor(instant(t)/1000),e=$('#clock');
+ if(e.h!==second||force){
+  e.h=second;
+  const [m,z]=clock(t).split(' '),cell=x=>x.replace(/\d/g,'<i>$&</i>');
+  e.innerHTML=`${cell(m)}<small aria-hidden="true">:${cell(String(second%60).padStart(2,'0'))}</small>\u00a0${z}`;
+ }
+ const s=Math.floor(t)+F.map(f=>f.id+phase(f)[1]+phase(f)[2]+f.stale+f.due+f.cs+(f.links||[]).length+JSON.stringify([f.airspeed??null,f.linesChanged??null,f.speedReason??null,f.speedBasis??null])+(f.help||0)+(f.ask?f.ask.id+JSON.stringify(f.ask.sent||0):'')).join()+JSON.stringify([sel,CLASH,markErr,boardAll,linked,narrow(),room(),side.machines.map(m=>[m.heard>0,m.quiet,m.ok,m.cant]),side.github.ok,side.fuel,side.dark,side.copy,side.refresh,view==='terminal'?CREW:[worries(),!CREW,sel.k==='flight'&&serving(sel.id)]]);
  if(s!==sig||force){sig=s;head();gauges();const grew=key();if(grew&&view==='tower'&&innerWidth>1120)layout();crew(force==='jump');tags();if(view==='board')drawBoard();badge();if(view==='terminal')drawTerminal();drawPanel()}
  if(view==='tower')move(dt);
 }
+function changeZone(value){
+ setZone(value);load();tick(0,true);
+}
+zonePicker.onchange=()=>{
+ const zone=zonePicker.value;
+ try{if(zone)localStorage.setItem(zoneKey,zone);else localStorage.removeItem(zoneKey)}catch{}
+ changeZone(zone);
+};
+zonePicker.onkeydown=e=>{if(e.key==='Escape')e.stopPropagation()};
+addEventListener('storage',e=>{if(e.key===zoneKey||e.key===null)changeZone(readZone())});
 let last=0;
-function frame(n){const gap=(n-last)/1000||0,dt=Math.min(.1,gap);last=n;t=(Date.now()+skew-day0)/6e4;requestAnimationFrame(frame);if(midnight()!==day0&&ready)load();tick(dt,gap>300?'jump':false);if(moving.size)flutter(n)}
+function frame(n){const gap=(n-last)/1000||0,dt=Math.min(.1,gap);last=n;const prev=Math.floor(t);t=at(Date.now()+skew);requestAnimationFrame(frame);
+ if(Math.floor(t)!==prev){
+  const changed=!zonePicker.value&&deviceZone()!==timeZone;
+  if(changed)setZone('');
+  if(changed||calendar.format(instant(t))!==today)load();
+ }
+ tick(dt,gap>300?'jump':false);if(moving.size)flutter(n)}
 function choose(s){const fromBriefing=sel.fromBriefing;sel=s;markErr='';if(view!=='tower'){location.hash='tower';show('tower')}if(document.activeElement&&panel.contains(document.activeElement))document.activeElement.blur();tick(0,true);const h=panel.querySelector('h2.big');if(h)h.focus({preventScroll:true});
  if(s.k==='home'&&fromBriefing){briefing.querySelector('summary').focus();briefing.scrollIntoView({block:'start'});return}
  const b=panel.getBoundingClientRect(),behavior=calm.matches?'auto':'smooth';if(s.k!=='home'&&(b.top>innerHeight*.6||b.top<-40))panel.scrollIntoView({behavior,block:'start'});else if(!narrow()&&scrollY)scrollTo({top:0,behavior});else if(s.k==='home'&&narrow()&&$('#radar').getBoundingClientRect().top<0)$('#radar').scrollIntoView({behavior,block:'start'})}
 
 // ---- wiring
 document.addEventListener('click',e=>{const q=s=>e.target.closest(s);let b;
+ if(q('[data-refresh]'))return void refreshUsage();
  if(b=q('button[data-cleanup]'))return void sendCleanup(b.dataset.cleanup);
  if(b=q('[data-send]'))return void b.closest('.ask').send();
  if(b=q('[data-c]'))return choose({k:'clash',id:b.dataset.c});if(b=q('[data-mark]'))return void mark(+b.dataset.mark);

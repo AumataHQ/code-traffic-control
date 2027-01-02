@@ -1,7 +1,16 @@
-// Emergent.FM radio in the tower header, checked on a private copy of the tower and a made-up browser Audio.
+// Emergent.FM multi-station radio in the tower header, checked on a private copy of the tower and a made-up browser Audio.
 // Nothing here reaches the internet: every non-local request is aborted and counted, and no real sound is played.
 const {fs, chromium, exe, ok, wait, D, ask, stop, J, rep} = require('./kit.cjs');
-const {spawn} = require('child_process'), http = require('http'), path = require('path'), ROOT = path.join(__dirname, '..'), STREAM = 'https://stream.emergent.fm/stream';
+const {spawn} = require('child_process'), http = require('http'), path = require('path'), ROOT = path.join(__dirname, '..');
+const STATIONS = [
+  {id: 'lofi', name: 'Lo-fi hip hop', url: 'https://stream.emergent.fm/stream'},
+  {id: 'chillhop', name: 'Chillhop', url: 'https://stream.emergent.fm/chillhop'},
+  {id: 'chillstep', name: 'Chillstep and downtempo', url: 'https://stream.emergent.fm/chillstep'},
+  {id: 'ambient', name: 'Ambient', url: 'https://stream.emergent.fm/ambient'},
+  {id: 'piano', name: 'Neoclassical piano', url: 'https://stream.emergent.fm/piano'},
+  {id: 'christmas', name: 'Christmas lo-fi', url: 'https://stream.emergent.fm/christmas'},
+];
+const EXPECTED_MEDIA_SRC = 'media-src ' + STATIONS.map(s => s.url).join(' ');
 // Our own loopback port, picked by the kernel, so a sibling test on this machine can't collide with this one.
 const freePort = () => new Promise((r, j) => { const s = http.createServer(); s.on('error', j); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 // The tower itself, on the private data folder kit.cjs made, with the given address.
@@ -15,13 +24,12 @@ const startOn = (p, data) => {
   });
 };
 // A made-up browser Audio. It records every address and call a player makes, and lets the test fire stream events.
-// It also stands in for an <audio> element, in case the player uses one instead of `new Audio()`.
+// All sound is simulated: nothing is fetched or played.
 const fakeAudio = () => {
-  // One fake player per real <audio> element, keyed in a WeakMap. All sound is simulated: nothing is fetched or played.
   const rec = window.__radio = {created: [], calls: [], held: new Map()};
   const state = a => { let x = rec.held.get(a); if (!x) rec.held.set(a, x = {src: '', vol: 1, paused: true, ev: {}, gen: 0}); return x; };
   class FakeAudio extends EventTarget {
-    constructor(src) { super(); rec.created.push(this); rec.calls.push(JSON.parse(JSON.stringify(['new']))); this.src = src ?? ''; }
+    constructor(src) { super(); rec.created.push(this); rec.calls.push(['new']); this.src = src ?? ''; }
     get src() { return state(this).src; }
     set src(v) { const st = state(this), s = String(v); st.src = s; st.gen++; st.paused = true; rec.calls.push(['src', s]); }
     get volume() { return state(this).vol; }
@@ -46,11 +54,7 @@ const fakeAudio = () => {
     getAttribute(n) { return n === 'src' ? state(this).src : null; }
   }
   const P = FakeAudio.prototype, NativeAudio = window.Audio;
-  // `new Audio()` makes an <audio> element, and HTMLAudioElement's native accessors would shadow a plain
-  // prototype patch. So hand out a real element with the fake's own descriptors installed on the instance.
-  window.Audio = function Audio(src) { const el = new NativeAudio(); rec.created.push(el); rec.calls.push(JSON.parse(JSON.stringify(['new']))); for (const k of Object.getOwnPropertyNames(P)) if (k !== 'constructor') Object.defineProperty(el, k, Object.getOwnPropertyDescriptor(P, k)); state(el); if (src != null) el.src = src; return el; };
-  // An element made another way (document.createElement('audio')) only gets the fakes if it has an address (none in this app).
-  // Fire a stream event at every fake player that still holds an address.
+  window.Audio = function Audio(src) { const el = new NativeAudio(); rec.created.push(el); rec.calls.push(['new']); for (const k of Object.getOwnPropertyNames(P)) if (k !== 'constructor') Object.defineProperty(el, k, Object.getOwnPropertyDescriptor(P, k)); state(el); if (src != null) el.src = src; return el; };
   rec.fire = (t, only) => { for (const el of new Set(rec.held.keys())) { const s = state(el); if (s.src && (!only || s.src === only)) for (const f of s.ev[t] || []) f.call(el, new Event(t)); } };
 };
 (async () => {
@@ -67,89 +71,243 @@ const fakeAudio = () => {
 })().catch(e => { console.log('FAIL crashed', e.stack.slice(0, 600)); process.exit(1); });
 
 async function run(P, s, b) {
-  const U = `http://127.0.0.1:${P}/`;
-  await ask(P, '127.0.0.2', 'POST', '/report', rep([J(1), J(2)]));
+  const U = `http://127.0.0.1:${P}/`, iso = h => new Date(Date.now() + h * 36e5).toISOString();
+  const tank = (app, id, left, name = null) => ({app, id, name, read: iso(0), limits: [{id: 'w', name: null, part: false, mins: 10080, left, resets: iso(90)}]});
+  await ask(P, '127.0.0.2', 'POST', '/report', {...rep([J(1), J(2)]), fuel: [tank('codex', 'x', 46), tank('claude', 'c', 61), tank('antigravity', 'g', 81)]});
   let p;
-  const open = async (w, h, touch = false) => {
-    const c = await b.newContext({viewport: {width: w, height: h}, hasTouch: touch});
+  const shoot = name => process.env.SHOTS ? p.screenshot({path: path.join(process.env.SHOTS, `radio-${name}.png`)}) : Promise.resolve();
+  const open = async (w, h, touch = false, opts = {}) => {
+    const c = await b.newContext({viewport: {width: w, height: h}, hasTouch: touch, reducedMotion: opts.calm ? 'reduce' : 'no-preference'});
     p = await c.newPage(); p.errors = []; p.external = []; p.all = [];
     await p.addInitScript(fakeAudio);
-    // The network rule: the private tower or nothing. A stream address is aborted before it is ever connected.
+    if (opts.blockStorage) await p.addInitScript(() => { Object.defineProperty(window, 'localStorage', {get() { throw Error('Storage unavailable'); }}); });
+    // The network rule: the private tower or nothing. Every non-local address is aborted before it can connect.
     await p.route('**/*', route => { const u = route.request().url(); p.all.push(u); if (u.startsWith(U) || u.startsWith('data:')) return route.continue(); p.external.push(u); return route.abort('blockedbyclient'); });
+    if (opts.snapshot) await p.addInitScript(() => { window.EventSource = class {}; });
     p.on('pageerror', e => p.errors.push(e.message));
     const response = await p.goto(U); await wait(600);
-    const policy = response.headers()['content-security-policy'] || '';
-    ok('media policy permits only the station stream', policy.split(';').map(s => s.trim()).find(s => s.startsWith('media-src ')) === 'media-src ' + STREAM);
+    const policy = response.headers()['content-security-policy'] || '', parts = policy.split(';').map(x => x.trim());
+    ok('media policy permits only the six verified Emergent.FM streams', parts.find(x => x.startsWith('media-src ')) === EXPECTED_MEDIA_SRC && parts.find(x => x.startsWith('connect-src ')) === "connect-src 'self'", policy);
     return p;
   };
   const radio = () => p.evaluate(() => {
-    const $ = s => document.querySelector(s), r = $('#radio'), t = $('#radio-toggle'), panel = $('#radio-panel'), play = $('#radio-play'), vol = $('#radio-volume'), st = $('#radio-status');
-    const miss = [['#radio', r], ['#radio-toggle', t], ['#radio-panel', panel], ['#radio-play', play], ['#radio-volume', vol], ['#radio-status', st]].filter(([, e]) => !e).map(([n]) => 'missing ' + n);
+    const $ = s => document.querySelector(s), r = $('#radio'), t = $('#radio-toggle'), panel = $('#radio-panel'), play = $('#radio-play'), vol = $('#radio-volume'), mute = $('#radio-mute'), st = $('#radio-status'), preset = $('#radio-preset'), station = $('#radio-station'), note = $('#radio-note'), slots = $('#radio-stations');
+    const miss = [['#radio', r], ['#radio-toggle', t], ['#radio-panel', panel], ['#radio-play', play], ['#radio-volume', vol], ['#radio-mute', mute], ['#radio-status', st], ['#radio-preset', preset], ['#radio-station', station], ['#radio-note', note], ['#radio-stations', slots]].filter(([, e]) => !e).map(([n]) => 'missing ' + n);
     if (miss.length) return {miss};
     const shown = e => !e.closest('[hidden]') && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
-    return {state: r.getAttribute('data-state'), label: t.getAttribute('aria-label'), controls: t.getAttribute('aria-controls'), expanded: t.getAttribute('aria-expanded'),
-      panelHidden: panel.hidden, playShown: shown(play), text: play.textContent.trim(), tag: play.tagName, type: vol.getAttribute('type') ?? vol.type,
-      min: vol.getAttribute('min') ?? vol.min, max: vol.getAttribute('max') ?? vol.max, val: vol.value,
-      statusRole: st.getAttribute('role'), status: st.textContent.trim(), focus: document.activeElement && (document.activeElement.id || document.activeElement.tagName)};
+    const inputs = [...slots.querySelectorAll('input[type="radio"]')], checked = inputs.find(x => x.checked);
+    return {
+      state: r.getAttribute('data-state'), buffering: r.getAttribute('data-buffering'),
+      label: t.getAttribute('aria-label'), controls: t.getAttribute('aria-controls'), expanded: t.getAttribute('aria-expanded'),
+      hasReceiver: !!t.querySelector('svg.radio-receiver'),
+      panelRole: panel.getAttribute('role'), panelHidden: panel.hidden,
+      playShown: shown(play), text: play.textContent.trim(), tag: play.tagName,
+      type: vol.getAttribute('type') ?? vol.type, min: vol.getAttribute('min') ?? vol.min, max: vol.getAttribute('max') ?? vol.max, val: vol.value,
+      level: $('#radio-level')?.textContent.trim(), muted: mute.getAttribute('aria-pressed'), muteLabel: mute.getAttribute('aria-label'),
+      statusRole: st.getAttribute('role'), status: st.textContent.trim(),
+      preset: preset.textContent.trim(), station: station.textContent.trim(), note: note.textContent.trim(),
+      stations: inputs.map(x => [x.value, x.closest('label')?.querySelector('.radio-ch-name')?.textContent.trim()]),
+      selected: checked?.value || null,
+      focus: document.activeElement && (document.activeElement.id || document.activeElement.value || document.activeElement.tagName),
+    };
   });
-  // What the fake player has been asked to do since the page loaded.
-  // "made" counts players the page built (only Audio counts), "calls" is the player's call log, "held" every player state.
   const rec = () => p.evaluate(() => {
     const r = window.__radio, all = [...r.held.keys()].map(el => ({src: el.src, paused: el.paused, vol: el.volume})), last = all.at(-1), live = all.filter(x => x.src);
-    return {made: r.calls.filter(c => c[0] === 'new').length, calls: r.calls.map(c => c.slice(0, 2)), live, held: all, playing: !!last && last.src === 'https://stream.emergent.fm/stream' && !last.paused, vol: last ? last.vol : null, paused: last ? last.paused : true, last};
+    return {made: r.calls.filter(c => c[0] === 'new').length, calls: r.calls.map(c => c.slice(0, 2)), live, held: all, activeSrc: last && !last.paused ? last.src : '', vol: last ? last.vol : null, paused: last ? last.paused : true, last};
   });
-  // Requests the page tried to make, and addresses of the stream it handed to the fake player (never fetched).
   const leaked = () => p.external.filter(u => /emergent\.fm|stream/i.test(u)), realStream = () => p.all.filter(u => /emergent\.fm|stream/i.test(u)), quiet = () => !leaked().length && !realStream().length;
-  const S = STREAM, stateIs = v => p.waitForFunction(v => document.querySelector('#radio')?.getAttribute('data-state') === v, v, {timeout: 1500}).then(() => true, () => false);
+  const stateIs = v => p.waitForFunction(v => document.querySelector('#radio')?.getAttribute('data-state') === v, v, {timeout: 1500}).then(() => true, () => false);
+  const axeClean = async tag => {
+    await p.addScriptTag({path: require.resolve('axe-core/axe.min.js')}).catch(() => {});
+    const v = await p.evaluate(() => axe.run({exclude: [['#fuel']]}).then(r => r.violations.map(x => x.id + ' ' + x.nodes.slice(0, 2).map(n => n.target).join()))).catch(e => [e.message.slice(0, 90)]);
+    ok(`accessibility clean (${tag})`, !v.length, v.join(' | '));
+  };
+
   await open(1440, 900);
-  // 1. there, closed, idle and quiet
+  // 1. Unmistakable header radio, closed, idle, all 6 verified stations, zero audio/network
   let r = await radio(), a = await rec();
-  ok('radio sits in the header with the agreed names and attributes', !r.miss && r.state === 'idle' && r.label === 'Emergent.FM radio' && r.controls === 'radio-panel' && r.expanded === 'false' && r.type === 'range' && +r.min === 0 && +r.max === 100 && +r.val === 30 && r.statusRole === 'status', JSON.stringify(r).slice(0, 280));
-  ok('it starts closed, volume 30, Play shown as text, nothing loaded', !r.miss && r.panelHidden === true && +r.val === 30 && r.tag === 'BUTTON' && r.text === 'Play' && !r.playShown && a.made === 0 && !a.calls.length && quiet(), JSON.stringify(r).slice(0, 200));
+  ok('header radio has receiver mark, accessible attributes, dialog panel and six verified stations',
+    !r.miss && r.hasReceiver && r.state === 'idle' && /^Emergent\.FM radio\b/.test(r.label) &&
+    r.controls === 'radio-panel' && r.expanded === 'false' && r.panelRole === 'dialog' &&
+    r.type === 'range' && +r.min === 0 && +r.max === 100 && +r.val === 30 && r.statusRole === 'status' &&
+    JSON.stringify(r.stations) === JSON.stringify(STATIONS.map(x => [x.id, x.name])),
+    JSON.stringify(r).slice(0, 360));
+  ok('starts closed, default Lo-fi hip hop, volume 30%, Play shown as text, nothing loaded',
+    !r.miss && r.panelHidden === true && r.selected === 'lofi' && r.station === 'Lo-fi hip hop' && r.preset === 'Station 01' &&
+    r.tag === 'BUTTON' && r.text === 'Play' && !r.playShown && a.made === 0 && !a.calls.length && quiet(),
+    JSON.stringify({r, a}).slice(0, 300));
+  await axeClean('radio closed');
+  await shoot('1440-closed');
+
   if (!r.miss) {
-    // 2. opening it asks nothing of the network or the player
+    // 2. Opening & switching stations while off makes zero audio/network calls
     await p.click('#radio-toggle'); await wait(150); r = await radio(); a = await rec();
-    ok('opening shows the panel and stays idle', r.expanded === 'true' && r.panelHidden === false && r.playShown && r.state === 'idle', JSON.stringify({expanded: r.expanded, state: r.state}));
-    ok('opening and loading make no stream request', a.made === 0 && !a.calls.length && quiet(), JSON.stringify(a).slice(0, 240));
-    // 3. an explicit Play connects to the stream address
-    await p.click('#radio-play'); ok('Play reaches the playing state', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
-    ok('Play connects to the stream address, and nothing else', a.made > 0 && a.live.length === 1 && a.live[0].src === S && a.calls.some(c => c[0] === 'play' && c[1] === S) && a.calls.filter(c => c[0] === 'src' && c[1] && c[1] !== S).length === 0, JSON.stringify(a.calls.slice(-6)));
-    ok('playing is shown in the wrapper, the button and the status', r.state === 'playing' && r.playShown && r.text !== 'Play' && r.status.length > 0 && !/error|fail/i.test(r.status), JSON.stringify({state: r.state, text: r.text, status: r.status}));
-    ok('no real stream was requested', quiet(), leaked().concat(realStream()).join());
-    // 4. volume
-    await p.evaluate(() => { const v = document.querySelector('#radio-volume'); v.value = '35'; v.dispatchEvent(new Event('input', {bubbles: true})); v.dispatchEvent(new Event('change', {bubbles: true})); }); await wait(100); a = await rec();
-    ok('the volume slider moves the player to the same level', a.vol > 0.34 && a.vol < 0.37 && +(await p.inputValue('#radio-volume')) === 35, `player=${a.vol} slider=${await p.inputValue('#radio-volume')}`);
-    ok('volume change does not restart the stream', a.made === 1 && a.calls.filter(c => c[0] === 'play').length === 1, `player=${a.vol} slider=${await p.inputValue('#radio-volume')}`);
-    // 5. closing the panel leaves it playing
-    await p.click('#radio-toggle'); await wait(120); r = await radio(); a = await rec();
-    ok('closing the panel keeps it playing', r.expanded === 'false' && r.panelHidden === true && r.state === 'playing' && a.playing && a.live.length === 1 && !a.calls.some(c => c[0] === 'pause'), JSON.stringify({state: r.state, calls: a.calls.slice(-3)}));
-    // 6. changing views leaves it playing, with the playing state still in the header. Board is always a visible view; Terminal
-    // is a link only once the tower has crew metadata, so follow it only when it is shown (the synthetic fixture below has none).
+    ok('opening shows the tuner dialog, focuses Play and stays idle',
+      r.expanded === 'true' && r.panelHidden === false && r.playShown && r.state === 'idle' && r.focus === 'radio-play',
+      JSON.stringify({expanded: r.expanded, state: r.state, focus: r.focus}));
+    ok('opening makes no player or stream request', a.made === 0 && !a.calls.length && quiet(), JSON.stringify(a));
+    await axeClean('tuner open idle');
+
+    await p.locator('#radio-stations label').nth(1).click(); await wait(120); r = await radio(); a = await rec();
+    ok('selecting Chillhop while off updates station readout without touching player or network',
+      r.selected === 'chillhop' && r.station === 'Chillhop' && r.preset === 'Station 02' && r.state === 'idle' &&
+      a.made === 0 && !a.calls.length && quiet(),
+      JSON.stringify({selected: r.selected, station: r.station, state: r.state, calls: a.calls}));
+
+    // 3. Explicit Play connects ONLY to Chillhop's verified URL
+    await p.click('#radio-play'); ok('Play reaches playing state on Chillhop', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
+    const chillhopUrl = STATIONS[1].url;
+    ok('Play connects to Chillhop stream and nothing else',
+      a.made === 1 && a.live.length === 1 && a.activeSrc === chillhopUrl &&
+      a.calls.some(c => c[0] === 'play' && c[1] === chillhopUrl) &&
+      a.calls.filter(c => c[0] === 'src' && c[1] && c[1] !== chillhopUrl).length === 0 && quiet(),
+      JSON.stringify(a.calls));
+    ok('playing state shown cleanly in wrapper, button, and status',
+      r.state === 'playing' && r.text === 'Stop' && r.status === 'Playing' && r.station === 'Chillhop',
+      JSON.stringify({state: r.state, text: r.text, status: r.status, station: r.station}));
+    await axeClean('tuner open playing');
+    await shoot('1440-playing');
+
+    // 4. Switching stations while playing cleanly stops/unloads old stream first, keeping ONE player
+    const callsBeforeSwitch = a.calls.length;
+    await p.locator('#radio-stations label').nth(4).click();
+    ok('switching to Neoclassical piano while playing reaches playing state', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
+    const switchCalls = a.calls.slice(callsBeforeSwitch), pianoUrl = STATIONS[4].url;
+    const unloadIdx = switchCalls.findIndex(c => c[0] === 'unload'), pauseIdx = switchCalls.findIndex(c => c[0] === 'pause' && c[1] === chillhopUrl), newSrcIdx = switchCalls.findIndex(c => c[0] === 'src' && c[1] === pianoUrl);
+    ok('switching cleanly stops and unloads previous stream before starting the new one on the single player',
+      a.made === 1 && a.live.length === 1 && a.activeSrc === pianoUrl && r.station === 'Neoclassical piano' && r.preset === 'Station 05' &&
+      pauseIdx >= 0 && unloadIdx > pauseIdx && newSrcIdx > unloadIdx && quiet(),
+      JSON.stringify({made: a.made, live: a.live, switchCalls}));
+
+    // 5. Keyboard selection: ArrowDown, Home, End, Enter stop/play, ArrowUp while off, and Escape without closing Flight Details
+    await p.evaluate(() => tower.choose({k: 'flight', id: tower.F[0].id})); await wait(100);
+    await p.click('#radio-toggle'); await wait(120);
+    await p.locator('#radio-stations input:checked').focus();
+    await p.keyboard.press('ArrowDown');
+    ok('ArrowDown switches to Christmas lo-fi while playing', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
+    ok('ArrowDown tuned to Christmas lo-fi verified stream on the single player',
+      r.selected === 'christmas' && r.station === 'Christmas lo-fi' && a.made === 1 && a.activeSrc === STATIONS[5].url,
+      JSON.stringify({selected: r.selected, activeSrc: a.activeSrc, made: a.made}));
+
+    await p.keyboard.press('Home'); await wait(60); r = await radio(); a = await rec();
+    ok('Home jumps to Station 01 Lo-fi hip hop', r.selected === 'lofi' && a.activeSrc === STATIONS[0].url && a.made === 1, JSON.stringify({selected: r.selected, activeSrc: a.activeSrc}));
+
+    await p.keyboard.press('End'); await wait(60); r = await radio(); a = await rec();
+    ok('End jumps to Station 06 Christmas lo-fi', r.selected === 'christmas' && a.activeSrc === STATIONS[5].url && a.made === 1, JSON.stringify({selected: r.selected, activeSrc: a.activeSrc}));
+
+    await p.keyboard.press('Enter'); ok('Enter on station list stops active playback', await stateIs('idle')); await wait(60); r = await radio(); a = await rec();
+    ok('Enter stop cleanly unloaded the stream', r.state === 'idle' && r.text === 'Play' && a.paused && !a.last.src, JSON.stringify({state: r.state, last: a.last}));
+
+    const callsWhileIdle = a.calls.length;
+    await p.keyboard.press('ArrowUp'); await wait(100); r = await radio(); a = await rec();
+    ok('ArrowUp while stopped selects Neoclassical piano without touching player or network',
+      r.selected === 'piano' && r.station === 'Neoclassical piano' && r.state === 'idle' && a.calls.length === callsWhileIdle && quiet(),
+      JSON.stringify({selected: r.selected, state: r.state, extra: a.calls.slice(callsWhileIdle)}));
+
+    await p.keyboard.press('Enter'); ok('Enter on station list starts playback when stopped', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
+    ok('Enter started Neoclassical piano on the single player', a.made === 1 && a.activeSrc === pianoUrl, JSON.stringify({made: a.made, activeSrc: a.activeSrc}));
+
+    await p.keyboard.press('Escape'); await wait(120); r = await radio();
+    const selAfterEsc = await p.evaluate(() => tower.sel.k);
+    ok('Escape closes tuner, returns focus to radio button, keeps playing and preserves open Flight Details',
+      r.expanded === 'false' && r.panelHidden === true && r.focus === 'radio-toggle' && r.state === 'playing' && selAfterEsc === 'flight',
+      JSON.stringify({expanded: r.expanded, focus: r.focus, state: r.state, selAfterEsc}));
+    await p.keyboard.press('Escape'); await wait(100);
+
+    // 6. Volume slider and mute/unmute without restarting stream
+    await p.click('#radio-toggle'); await wait(120);
+    const playsBeforeVol = (await rec()).calls.filter(c => c[0] === 'play').length;
+    await p.evaluate(() => { const v = document.querySelector('#radio-volume'); v.value = '65'; v.dispatchEvent(new Event('input', {bubbles: true})); v.dispatchEvent(new Event('change', {bubbles: true})); }); await wait(80);
+    r = await radio(); a = await rec();
+    ok('volume slider moves player volume to 65% without restarting',
+      a.vol > 0.64 && a.vol < 0.66 && +r.val === 65 && r.level === '65%' && a.made === 1 && a.calls.filter(c => c[0] === 'play').length === playsBeforeVol,
+      JSON.stringify({vol: a.vol, val: r.val, level: r.level, made: a.made}));
+
+    await p.click('#radio-mute'); await wait(80); r = await radio(); a = await rec();
+    ok('Mute sets player volume to 0 without stopping or restarting stream',
+      a.vol === 0 && +r.val === 0 && r.level === '0%' && r.muted === 'true' && r.muteLabel === 'Unmute' && r.state === 'playing' && a.calls.filter(c => c[0] === 'play').length === playsBeforeVol,
+      JSON.stringify({vol: a.vol, val: r.val, muted: r.muted, state: r.state}));
+
+    await p.click('#radio-mute'); await wait(80); r = await radio(); a = await rec();
+    ok('Unmute restores prior 65% volume without restarting stream',
+      a.vol > 0.64 && a.vol < 0.66 && +r.val === 65 && r.muted === 'false' && r.muteLabel === 'Mute' && a.calls.filter(c => c[0] === 'play').length === playsBeforeVol,
+      JSON.stringify({vol: a.vol, val: r.val, muted: r.muted}));
+
+    // 7. Closing panel and changing views keeps playback alive
+    await p.click('#radio-close'); await wait(120); r = await radio(); a = await rec();
+    ok('closing panel via Close button returns focus to trigger and keeps playing',
+      r.expanded === 'false' && r.panelHidden === true && r.focus === 'radio-toggle' && r.state === 'playing' && a.activeSrc === pianoUrl,
+      JSON.stringify({expanded: r.expanded, focus: r.focus, state: r.state}));
+
     const views = ['#board', ...(await p.locator('nav a[href="#terminal"]').isVisible() ? ['#terminal'] : []), '#tower'];
     for (const v of views) {
-      await p.click(`nav a[href="${v}"]`); await wait(250); r = await radio(); a = await rec();
-      ok(`going to ${v.slice(1)} keeps it playing and shows it in the header`, r.state === 'playing' && a.playing && !a.calls.some(c => c[0] === 'pause') && await p.locator('#radio-toggle').isVisible(), JSON.stringify({state: r.state, view: v, live: a.live.map(x => x.src)}));
+      await p.click(`nav a[href="${v}"]`); await wait(200); r = await radio(); a = await rec();
+      ok(`going to ${v.slice(1)} keeps playing and shows header radio`,
+        r.state === 'playing' && a.activeSrc === pianoUrl && await p.locator('#radio-toggle').isVisible(),
+        JSON.stringify({state: r.state, view: v, activeSrc: a.activeSrc}));
     }
-    // 7. a stream failure is shown, and Play tries again
+
+    // 8. Buffering, outage error, Retry recovery, ended, switch-clears-error, offline, and clean stop
     await p.click('#radio-toggle'); await wait(120);
-    await p.evaluate(s => window.__radio.fire('error', s), S); ok('a stream failure reaches the error state', await stateIs('error')); r = await radio();
-    ok('a failed stream shows as an error, with Play to try again', r.state === 'error' && r.playShown && (r.text === 'Play' || /retry|try again/i.test(r.text)) && r.status.length > 0, JSON.stringify({state: r.state, status: r.status, text: r.text}));
-    await p.click('#radio-play'); ok('trying again reaches the playing state', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
-    ok('trying again connects to the stream and plays again', r.state === 'playing' && a.playing && a.calls.filter(c => c[0] === 'play' && c[1] === S).length >= 2 && a.held.some(x => x.src === S && !x.paused), JSON.stringify({state: r.state, held: a.held, calls: a.calls.slice(-5)}));
-    // 8. stopping unloads the stream and goes back to idle
-    await p.click('#radio-play'); ok('stopping returns to idle', await stateIs('idle')); await wait(60); r = await radio(); a = await rec();
-    ok('stopping unloads the stream and goes back to idle', r.state === 'idle' && r.text === 'Play' && a.calls.some(c => c[0] === 'pause' || c[0] === 'unload') && a.last.paused && !a.last.src && !a.playing && quiet(), JSON.stringify({state: r.state, held: a.held, calls: a.calls.slice(-5)}));
-    // 9. Escape closes the panel and hands focus back to the radio button
-    await p.focus('#radio-play'); await p.keyboard.press('Escape'); await wait(150); r = await radio();
-    ok('Escape closes the panel and gives the radio button its focus back', r.expanded === 'false' && r.panelHidden === true && r.focus === 'radio-toggle', JSON.stringify({expanded: r.expanded, focus: r.focus}));
+    await p.evaluate(s => window.__radio.fire('waiting', s), pianoUrl); await wait(60); r = await radio();
+    ok('stream stall shows Buffering status while staying active', r.state === 'playing' && r.buffering === 'true' && r.status === 'Buffering…', JSON.stringify({state: r.state, buffering: r.buffering, status: r.status}));
+    await p.evaluate(s => window.__radio.fire('playing', s), pianoUrl); await wait(60); r = await radio();
+    ok('stream recovers cleanly from buffering to Playing', r.state === 'playing' && !r.buffering && r.status === 'Playing', JSON.stringify({state: r.state, buffering: r.buffering, status: r.status}));
+
+    await p.evaluate(s => window.__radio.fire('error', s), pianoUrl); ok('stream failure reaches error state', await stateIs('error')); r = await radio(); a = await rec();
+    ok('outage shows Offline, Retry button, actionable note, and unloads stream',
+      r.state === 'error' && r.status === 'Offline' && r.text === 'Retry' && /retry|another station/i.test(r.note) && a.paused && !a.last.src,
+      JSON.stringify({state: r.state, status: r.status, text: r.text, note: r.note, last: a.last}));
+    await axeClean('tuner open error');
+    await shoot('1440-error');
+
+    await p.click('#radio-play'); ok('Retry reconnects and reaches playing state', await stateIs('playing')); await wait(60); r = await radio(); a = await rec();
+    ok('Retry plays on the same single player', a.made === 1 && a.activeSrc === pianoUrl && r.state === 'playing', JSON.stringify({made: a.made, activeSrc: a.activeSrc}));
+
+    await p.evaluate(s => window.__radio.fire('ended', s), pianoUrl); ok('ended stream reaches error state', await stateIs('error'));
+    const callsBeforeErrPick = (await rec()).calls.length;
+    await p.locator('#radio-stations label').nth(3).click(); await wait(80); r = await radio(); a = await rec();
+    ok('picking Ambient from error clears error to idle without unsolicited playback',
+      r.selected === 'ambient' && r.state === 'idle' && r.text === 'Play' && a.calls.length === callsBeforeErrPick,
+      JSON.stringify({selected: r.selected, state: r.state, text: r.text}));
+
+    await p.click('#radio-play'); await stateIs('playing');
+    await p.evaluate(() => window.dispatchEvent(new Event('offline'))); ok('browser offline event stops stream into error state', await stateIs('error')); r = await radio(); a = await rec();
+    ok('offline error explains outage and unloads stream', /offline/i.test(r.note) && a.paused && !a.last.src, JSON.stringify({note: r.note, last: a.last}));
+
+    // Select Chillstep and set volume 48 before reload to test preference restoration without autoplay
+    await p.locator('#radio-stations label').nth(2).click();
+    await p.evaluate(() => { const v = document.querySelector('#radio-volume'); v.value = '48'; v.dispatchEvent(new Event('input', {bubbles: true})); });
+    await wait(80);
   }
-  // 10. a reload never starts playing by itself
-  await p.reload(); await p.waitForLoadState('load'); await wait(700); r = await radio(); a = await rec();
-  ok('a reload is idle, silent and closed', !r.miss && r.state === 'idle' && r.expanded === 'false' && r.panelHidden === true && r.text === 'Play' && a.made === 0 && !a.calls.length && quiet(), JSON.stringify({state: r.state, calls: a.calls, missing: r.miss}));
-  ok('no page errors at desktop', !p.errors.length, p.errors.join(' | ')); await p.context().close();
-  // 11. layouts: desktop, phone and a smaller phone; closed, then open, then playing
+
+  // 9. Reload restores station & volume WITHOUT autoplay, zero audio/network calls
+  await p.reload(); await p.waitForLoadState('load'); await wait(600); r = await radio(); a = await rec();
+  ok('reload restores chosen station and volume while staying idle, silent and closed',
+    !r.miss && r.state === 'idle' && r.expanded === 'false' && r.panelHidden === true &&
+    r.selected === 'chillstep' && r.station === 'Chillstep and downtempo' && r.preset === 'Station 03' &&
+    +r.val === 48 && r.level === '48%' && r.text === 'Play' && a.made === 0 && !a.calls.length && quiet(),
+    JSON.stringify({r, a}).slice(0, 320));
+
+  // Corrupt/arbitrary URL in localStorage is rejected and falls back cleanly
+  await p.evaluate(() => localStorage.setItem('ctc.radio.v1', JSON.stringify({station: 'https://evil.example/a.mp3', volume: 999, unmuted: -5})));
+  await p.reload(); await p.waitForLoadState('load'); await wait(500); r = await radio(); a = await rec();
+  ok('invalid or arbitrary URL in storage falls back safely to Lo-fi hip hop at 30% without autoplay',
+    !r.miss && r.selected === 'lofi' && r.station === 'Lo-fi hip hop' && +r.val === 30 && r.state === 'idle' && a.made === 0 && quiet(),
+    JSON.stringify({selected: r.selected, val: r.val, state: r.state, made: a.made}));
+  ok('no page errors at desktop', !p.errors.length, p.errors.join(' | '));
+  await p.context().close();
+
+  // Blocked storage degrades gracefully
+  await open(1440, 900, false, {blockStorage: true});
+  await p.click('#radio-toggle'); await wait(100);
+  await p.locator('#radio-stations label').nth(1).click();
+  await p.click('#radio-play'); ok('radio works with blocked localStorage', await stateIs('playing') && !p.errors.length, p.errors.join(' | '));
+  await p.context().close();
+
+  // 10. Layouts: 1440 desktop, 390 phone, 320 narrow phone — closed, open, playing, preserving Usage & timezone controls
   for (const [w, h, touch] of [[1440, 900, false], [390, 844, true], [320, 640, true]]) {
-    await open(w, h, touch); r = await radio();
+    await open(w, h, touch, {calm: true}); r = await radio();
     if (r.miss) { ok(`header fits at ${w}`, false, r.miss.join(', ')); await p.context().close(); continue; }
     const tap = sel => touch ? p.tap(sel) : p.click(sel);
     const geo = () => p.evaluate(() => {
@@ -159,26 +317,95 @@ async function run(P, s, b) {
       const hit = (a, c) => a.l < c.r - 0.5 && c.l < a.r - 0.5 && a.t < c.b - 0.5 && c.t < a.b - 0.5;
       const over = items.filter(e => { const a = rect(e); return a.l < -0.5 || a.r > vw + 0.5; }).map(e => name(e) + ' ' + JSON.stringify(rect(e))), op = [];
       for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) { const A = rect(items[i]), B = rect(items[j]); if (hit(A, B)) op.push(name(items[i]) + ' x ' + name(items[j])); }
-      // Hit-test the corners and centre of the radio and its button: the header must win over anything in main.
       const cover = [];
       for (const e of [R, T]) for (const [x, y] of [[e.l + 1, e.t + 1], [e.r - 1, e.t + 1], [e.l + 1, e.b - 1], [e.r - 1, e.b - 1], [(e.l + e.r) / 2, (e.t + e.b) / 2]]) { const top = document.elementFromPoint(x, y); if (top && top.closest('#radio-panel')) continue; if (!top || !(top.closest('#radio') || (top.closest('header') && !top.closest('main')))) cover.push(`${x},${y} -> ${name(top || {})}`); }
+      const tz = rect(document.querySelector('#time-zone')), fuel = rect(document.querySelector('#fuel'));
       const inside = R.l >= -0.5 && R.r <= vw + 0.5 && R.t >= hd.top - 0.5 && R.b <= hd.bottom + 0.5 && T.l >= R.l - 0.5 && T.r <= R.r + 0.5 && T.t >= R.t - 0.5 && T.b <= R.b + 0.5;
-      return {scroll: document.documentElement.scrollWidth - vw, over, op, cover: cover.slice(0, 3), inside, R, T, hd: +hd.bottom.toFixed(1)};
+      return {scroll: document.documentElement.scrollWidth - vw, over, op, cover: cover.slice(0, 3), inside, R, T, tzOk: tz.w >= 44 && tz.h >= 44 && tz.l >= 0 && tz.r <= vw, fuelOk: fuel.w > 0 && fuel.h >= 44 && fuel.l >= 0 && fuel.r <= vw};
     });
     let g = await geo();
-    ok(`header fits at ${w} with the radio closed: no sideways scroll, overlap or cover`, g.scroll <= 0 && !g.over.length && !g.op.length && !g.cover.length && g.inside && g.T.w >= 24 && g.T.h >= 24, JSON.stringify(g).slice(0, 460));
+    ok(`header fits at ${w} with radio closed, Usage and timezone controls intact`,
+      g.scroll <= 0 && !g.over.length && !g.op.length && !g.cover.length && g.inside && g.T.w >= 44 && g.T.h >= 44 && g.tzOk && g.fuelOk,
+      JSON.stringify(g).slice(0, 500));
+    await shoot(`${w}-closed`);
+
     await tap('#radio-toggle'); await wait(180); g = await geo(); r = await radio();
     const panel = await p.evaluate(() => {
-      const el = document.querySelector('#radio-panel'), q = el.getBoundingClientRect(), name = e => e.id || e.tagName, hit = el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+      const el = document.querySelector('#radio-panel'), q = el.getBoundingClientRect(), name = e => e.id || e.value || e.tagName, hit = el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
       const tall = [...el.querySelectorAll('*')].filter(e => e.getClientRects().length).filter(e => { const c = e.getBoundingClientRect(); return c.left < q.left - 1 || c.right > q.right + 1; }).map(name);
-      // The controls in the panel must be reachable and tappable at their centres.
-      const blocked = [...el.querySelectorAll('button, input')].filter(e => e.getClientRects().length).filter(e => { const c = e.getBoundingClientRect(), top = document.elementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2); return !top || !el.contains(top); }).map(name);
-      return {inView: hit && q.left >= -0.5 && q.right <= innerWidth + 0.5 && q.width > 0 && q.height > 0, tall: tall.slice(0, 3), blocked, rect: [q.left, q.right, q.top, q.bottom].map(Math.round)};
+      const blocked = [...el.querySelectorAll('button, input')].filter(e => e.getClientRects().length).filter(e => {
+        const c = e.getBoundingClientRect();
+        if (c.bottom > q.bottom + 1 || c.top < q.top - 1) return false;
+        const top = document.elementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2);
+        return !top || !el.contains(top);
+      }).map(name);
+      return {inView: hit && q.left >= -0.5 && q.right <= innerWidth + 0.5 && q.bottom <= innerHeight + 1 && q.width > 0 && q.height > 0, tall: tall.slice(0, 3), blocked, rect: [q.left, q.right, q.top, q.bottom].map(Math.round)};
     });
-    ok(`radio panel open at ${w}: on screen, reachable, nothing spills sideways`, r.panelHidden === false && r.expanded === 'true' && panel.inView && !panel.tall.length && !panel.blocked.length && g.scroll <= 0, JSON.stringify({panel, scroll: g.scroll}).slice(0, 420));
-    await tap('#radio-play'); await p.waitForFunction(() => document.querySelector('#radio').getAttribute('data-state') === 'playing', null, {timeout: 1500}).catch(() => {}); await wait(80); g = await geo(); r = await radio(); a = await rec();
-    ok(`playing is visible and the header stays tidy at ${w}`, r.state === 'playing' && r.expanded === 'true' && r.playShown && a.playing && g.scroll <= 0 && !g.over.length && !g.op.length && !g.cover.length && g.inside, JSON.stringify({state: r.state, scroll: g.scroll, over: g.over, op: g.op, cover: g.cover}).slice(0, 400));
+    ok(`tuner open at ${w}: on screen, reachable, nothing spills sideways`,
+      r.panelHidden === false && r.expanded === 'true' && panel.inView && !panel.tall.length && !panel.blocked.length && g.scroll <= 0,
+      JSON.stringify({panel, scroll: g.scroll}).slice(0, 420));
+
+    await tap('#radio-stations label:nth-of-type(3)');
+    await tap('#radio-play'); await stateIs('playing'); await wait(80); g = await geo(); r = await radio(); a = await rec();
+    ok(`playing Chillstep is visible and header stays tidy at ${w}`,
+      r.state === 'playing' && r.station === 'Chillstep and downtempo' && r.expanded === 'true' && r.playShown && a.activeSrc === STATIONS[2].url &&
+      g.scroll <= 0 && !g.over.length && !g.op.length && !g.cover.length && g.inside,
+      JSON.stringify({state: r.state, station: r.station, scroll: g.scroll, over: g.over, op: g.op, cover: g.cover}).slice(0, 420));
+    await shoot(`${w}-playing`);
     ok(`no page errors at ${w}`, !p.errors.length, p.errors.join(' | '));
     await p.context().close();
   }
+
+  // The wordmark used to push Wall off the right edge with a full row of gauges.
+  // Use a two-digit hour in New York, both badges and the two numbered Grok accounts.
+  const now = Date.parse('2026-01-15T16:30:00Z');
+  await open(1600, 900, false, {calm: true, snapshot: true});
+  await p.evaluate(m => tower.take(m), {
+    now, all: true, machines: [{name: 'Studio', code: 'ST', heard: now, ok: true}], github: {ok: true},
+    flights: Array.from({length: 12}, (_, i) => ({id: 'job' + i, cs: 'ST ' + (100 + i), p: 'acme/shop', n: 'Build ' + i,
+      by: 'Codex', on: 'Studio', c: '#7cc7ff', ph: [[now - 60000, 'air', 'Took off']]})),
+    crew: {ready: true, ok: true, crews: [], care: Array(12).fill({})},
+    fuel: ['Antigravity', 'Claude', 'Codex', 'Grok Build 1', 'Grok Build 2', 'Muse'].map(name =>
+      ({name, app: name.split(' ')[0].toLowerCase(), level: 'ok', left: 100, limits: []})),
+  });
+  await p.selectOption('#time-zone', 'America/New_York');
+  for (const mode of ['tower', 'wall']) {
+    if (mode === 'wall') {
+      await p.goto(U + '#wall');
+      await p.waitForSelector('html.wall');
+    }
+    for (const width of [1440, 1520, 1521, 1599, 1600, 1620, 1680, 1720, 1840, 1920]) {
+      await p.setViewportSize({width, height: 900});
+      const issues = await p.evaluate(() => {
+        const wall = document.documentElement.classList.contains('wall');
+        const controls = document.querySelectorAll(wall ? '.logo, #fuel, #time-zone, #radio-toggle, #full' : '.logo, nav a, #fuel, #time-zone, #radio-toggle, #full');
+        const problems = [];
+        let edge = 0;
+        for (const el of controls) {
+          const {left, right, top, bottom, width, height} = el.getBoundingClientRect();
+          if (left < edge || right > document.documentElement.clientWidth || top < 0 || bottom > innerHeight || width < 44 || height < 44 ||
+              !el.contains(document.elementFromPoint(left + width / 2, top + height / 2))) problems.push([el.id || el.hash, left, right]);
+          edge = right;
+        }
+        const badges = [...document.querySelectorAll('#n-up, #n-care')];
+        if (!wall && (badges.length !== 2 || badges.some(e => !e.offsetWidth || !e.innerText.startsWith('12')))) problems.push('badges');
+        if (!wall && !document.querySelector('.radio-label').offsetWidth) problems.push('Radio label');
+        const gauges = [...document.querySelectorAll('#fuel .tank b')];
+        if (gauges.length !== 6 || gauges.some(e => !e.offsetWidth || e.textContent !== '100%')) problems.push('gauges');
+        return problems;
+      });
+      ok(`all six gauges and clickable header controls fit at ${width} in ${mode}`, !issues.length, JSON.stringify(issues));
+      if (width === 1440 || width === 1600) await shoot(`${width}-six-${mode}`);
+    }
+  }
+  for (const width of [390, 320]) {
+    await p.setViewportSize({width, height: 844});
+    const fits = await p.evaluate(() => {
+      const clock = document.querySelector('#clock'), zone = document.querySelector('#time-zone').getBoundingClientRect();
+      return clock.scrollWidth <= clock.clientWidth + 1 && zone.right <= document.querySelector('#radio-toggle').getBoundingClientRect().left;
+    });
+    ok(`wall clock stays clear of Radio at ${width}`, fits);
+  }
+  ok('full header has no page errors or stream requests', !p.errors.length && quiet(), p.errors.join(' | '));
+  await p.context().close();
 }

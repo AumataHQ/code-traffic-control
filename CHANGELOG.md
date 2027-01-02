@@ -4,6 +4,21 @@ All notable changes to Code Traffic Control (CTC) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2027-01-02
+
+### Added
+
+- **On-demand and periodic usage checks:** Adds a **Refresh** control in **Fuel** and automatic tower checks every ten minutes even when no browser page is open, sharing an active check across viewers. Reporters pick up requests on their usual heartbeat to query Antigravity and reread local Claude Code and Codex records, while optional local Muse and Grok Build checks run read-only when configured on the tower. Not every provider supports live refresh and local records may remain unchanged until an account is used again; **Last read** keeps each provider's actual observation time (per window when readings differ) and never advances on retries, cache reads or failed checks.
+- **Per-browser dashboard time zone:** Lets each browser choose **Automatic** (device default), **UTC** or another supported time zone from the header clock. The preference stays local to that browser and updates displayed times, day boundaries for today's flights (including daylight saving transitions) and aged Fuel plan-worth dates while leaving elapsed durations and subscription windows unchanged.
+
+### Changed
+
+- **Multi-station Emergent.FM header radio tuner:** Expands the optional header radio into a six-station Emergent.FM tuner (**Lo-fi hip hop**, **Chillhop**, **Chillstep and downtempo**, **Ambient**, **Neoclassical piano** and **Christmas lo-fi**) with volume and mute controls, keyboard navigation, per-browser station and volume persistence, continuous playback across views and clean stop/retry handling on stream errors or offline events. Playback stays off by default with no autoplay on reload and no remote audio requested until **Play** is pressed.
+
+### Security
+
+- Updated the dashboard Content Security Policy `media-src` directive to allow only the six specific `https://stream.emergent.fm/` channel stream URLs while keeping `connect-src` restricted to `'self'`.
+
 ## [1.1.1] - 2027-01-02
 
 ### Added
@@ -64,6 +79,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Code Traffic Control (CTC): live radar scope and wall display, split-flap departure board, callsigns, ETAs, remote answering, file collision warnings, subscription fuel gauges, and Terminal runner gate tracking.
 
+[1.2.0]: https://github.com/AumataHQ/code-traffic-control/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/AumataHQ/code-traffic-control/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AumataHQ/code-traffic-control/compare/dea4a0c...v1.1.0
 [1.0.0]: https://github.com/AumataHQ/code-traffic-control/commit/dea4a0c

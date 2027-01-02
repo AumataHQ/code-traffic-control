@@ -1,11 +1,13 @@
-"""Cached provider quota bars from `t3 usage limits` -> private SQLite store.
+"""Provider quota bars from `t3 usage limits` -> private SQLite store.
 
 Run: python3 -I usage-limits.py            (one collection)
      MEISTERMOTO_USAGE_DIR=/dir python3 -I usage-limits.py
 
-Read-only: it runs the local `t3 usage limits` CLI once (bounded time and input,
+By default it runs the local `t3 usage limits` CLI once (bounded time and input,
 stderr discarded) and records only sanitized observations of the cached account
-limits. It never asks a provider for fresh quota and never consumes resets.
+limits. The tower uses --fresh after requesting new limits. For a mapped
+default Muse instance it also checks the local allowance if T3 has no fresh
+reading for that instance. No model turns, settings changes or quota resets.
 
 Privacy: every observation row carries source_pseudonym = first 20 hex of
 SHA-256("ctc.usage-limits.v1\\0" + driver + "\\0" + t3 account id). Nothing else
@@ -15,7 +17,7 @@ text. Display text, titles, notices, quota sources and errors are never read.
 The store directory and database file are kept at mode 0700 and 0600. Only
 those two fixed names are tightened; symlinks and unrelated paths are refused.
 
-Exit status: 0 when the read succeeded (including zero usable bars), nonzero
+Exit status: 0 when the read succeeded (fresh mode needs usable bars), nonzero
 when `t3 usage limits` is missing, times out, fails, emits too much output, or
 emits invalid JSON. Either way the only stdout is one fixed counter line.
 """
@@ -158,7 +160,7 @@ def observations_from_limits(limits, driver, source, now_ms=None):
     pool id; its `kind` and label never rename or merge a pool, so two different
     pools with equal percentages (or an unusual kind for a window) stay apart.
     """
-    if not isinstance(limits, dict):
+    if not isinstance(limits, dict) or limits.get("unavailable"):
         return
     checked_at = utc_ms(limits.get("checkedAt"))
     if checked_at is None:
@@ -296,15 +298,8 @@ def store_rows(conn, rows):
     return added, len(rows) - added
 
 
-def read_limits(env=None):
-    """Run `t3 usage limits` once, bounded; return decoded JSON.
-
-    Raises CliError when the CLI is missing, exits nonzero, times out, emits
-    more than CLI_MAX_BYTES, or emits invalid JSON. stderr and any partial
-    output are discarded, never printed. No provider call is made by this
-    script: the CLI's own cached view is all that is used.
-    """
-    cmd = ["t3", "usage", "limits"]
+def read_json(cmd, env=None):
+    """Run a quota command with bounded time, input and no diagnostic output."""
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                 env=env if env is not None else os.environ.copy(), start_new_session=True)
@@ -387,9 +382,68 @@ def read_limits(env=None):
         payload = json.loads(raw.decode("utf-8"), parse_constant=lambda _: None)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise CliError("invalid json")
+    return payload
+
+
+def read_limits(env=None):
+    payload = read_json(["t3", "usage", "limits"], env)
     if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), list):
         raise CliError("missing accounts list")
     return payload
+
+
+def muse_rows(data, source, since, now):
+    """A successful quota response has its own observation time, even at 0%."""
+    if not isinstance(data, dict) or type(data.get("schemaVersion")) is not int or data["schemaVersion"] != 1:
+        return []
+    allowance = data.get("allowance")
+    checked = allowance.get("asOfMs") if isinstance(allowance, dict) else None
+    if type(checked) is not int or not since <= checked <= now:
+        return []
+    rows = []
+    for key, pool, mins in (("window", "session", 300), ("weekly", "weekly", 10080)):
+        block = allowance.get(key)
+        if not isinstance(block, dict):
+            return []
+        used, reset = used_percent(block.get("usedPercent")), block.get("resetsAtMs")
+        if used is None or type(reset) is not int or not now < reset <= _MAX_UTC_US // 1000:
+            return []
+        rows.append((source, "muse", pool, used, checked, reset, mins, now))
+    return rows
+
+
+def fresh_rows(since, request):
+    home = Path(os.environ.get("T3CODE_HOME") or "~/.t3").expanduser()
+    try:
+        env_id = (home / "userdata/environment-id").read_text().strip()
+    except (OSError, UnicodeError):
+        env_id = ""
+    native = request["providers"]
+    accounts = [{"driver": p["driver"], "id": env_id + ":" + p["instanceId"], "limits": p["limits"]}
+                for p in native if env_id and p.get("instanceId")]
+    try:
+        rows = observations_from_payload({"accounts": accounts} if accounts else read_limits())
+    except CliError:
+        rows = []
+    # An invocation time, readAt, or a successful cache read is never proof
+    # of a new observation. Do not import future, stale or expired readings.
+    now = int(time.time() * 1000)
+    rows = [r for r in rows if since <= r[4] <= now and (r[5] is None or r[5] > now) and r[6]]
+    if request.get("muse"):
+        try:
+            # Only the default local instance can be identified by the local
+            # CLI. Never assign its result to an arbitrary mapped account.
+            source = pseudonym(env_id + ":muse", "muse")
+            have = {r[2] for r in rows if r[0] == source and r[1] == "muse"}
+            if env_id and request["muse"] == source and not set(DRIVER_POOLS["muse"]).issubset(have):
+                # The tower's PATH can put the unrelated MusE audio sequencer
+                # ahead of the user-local Muse Code launcher. Never run it.
+                launcher = str(Path.home() / ".local/bin/muse")
+                data = read_json([launcher, "usage", "--json"], dict(os.environ, MUSE_NO_AUTO_UPDATE="1", MUSE_LOGIN="0"))
+                rows.extend(r for r in muse_rows(data, source, since, int(time.time() * 1000)) if r[2] not in have)
+        except (CliError, OSError, UnicodeError):
+            pass
+    return rows
 
 
 def store_path(env=None):
@@ -401,7 +455,10 @@ def store_path(env=None):
 
 
 def collect(db_path, payload):
-    rows = observations_from_payload(payload)
+    return save(db_path, observations_from_payload(payload))
+
+
+def save(db_path, rows):
     conn = open_store(db_path)
     try:
         added, seen = store_rows(conn, rows)
@@ -415,7 +472,15 @@ def main():
     rejected = "limits: added=0 duplicate=0 rejected=1"
     try:
         db_path = store_path()
-        payload = read_limits()
+        if sys.argv[1:2] == ["--fresh"]:
+            raw = sys.stdin.buffer.read(CLI_MAX_BYTES + 1)
+            if len(raw) > CLI_MAX_BYTES:
+                raise CliError()
+            rows = fresh_rows(int(sys.argv[2]), json.loads(raw))
+            if not rows:
+                raise CliError()
+        else:
+            rows = observations_from_payload(read_limits())
     except CliError:
         # Missing, timed-out, failed, oversized or invalid CLI output: no store
         # write, one fixed counter line, nonzero exit.
@@ -428,7 +493,7 @@ def main():
         print(rejected)
         return 1
     try:
-        added, duplicate = collect(db_path, payload)
+        added, duplicate = save(db_path, rows)
         line = f"limits: added={int(added)} duplicate={int(duplicate)}"
     except KeyboardInterrupt:
         print(rejected)

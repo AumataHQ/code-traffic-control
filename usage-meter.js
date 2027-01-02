@@ -185,15 +185,17 @@ const WAITING = {few: r => { const n = Math.ceil(r.need - 1e-9); return ` It nee
 const until = o => o.to ? ' until ' + new Date(o.to.slice(0, 10) + 'T00:00:00Z').toLocaleDateString('en-US', {month: 'long', day: 'numeric', timeZone: 'UTC'}) : ' for now';
 
 const date = at => new Date(at).toLocaleDateString('en-US', {month: 'long', day: 'numeric'});
+const stamp = n => Number.isFinite(n) && n > 0 && Number.isFinite(new Date(n).getTime());
 const sentence = s => s[0].toUpperCase() + s.slice(1);
 export const complete = r => !r.missing && !r.behind && !r.out.length && part(r.unassigned.share) <= SOME && part(r.unsure.share) <= SOME && !unlogged(r);
 
 export function words(r) {
   const notes = [], lost = part(r.unassigned.share) > SOME, guessed = part(r.unsure.share) > SOME, hidden = r.state === 'ready' && unlogged(r), {state, reason, least, usd: figure} = verdict(r);
   let text = 'Still measuring what a full ' + window(r.mins) + ' is worth.' + (WAITING[reason]?.(r) || '');
+  const through = figure && r.old && stamp(r.to) ? r.to : null;
   if (figure) {
     const own = adjusted(r), amount = least ? 'at least ' + dollars(least) : figure.mid ? 'about ' + dollars(figure.mid) : `${dollars(figure.low)} to ${dollars(figure.high)}`;
-    text = `A full ${window(r.mins)} is worth ${amount} of ${own ? '' : 'API '}use. Measured over ${Math.round(r.points)} points${r.old ? ', through ' + date(r.to) : ''}.`;
+    text = `A full ${window(r.mins)} is worth ${amount} of ${own ? '' : 'API '}use. Measured over ${Math.round(r.points)} points${through != null ? ', through ' + date(through) : ''}.`;
     if (own) notes.push('Some API charges don’t count on this plan, so they’re left out.');
     if (r.charges && !r.charges.confirmed) notes.push('How the plan counts some of this use isn’t confirmed.');
     if (r.offer) notes.push(`Usage counts ${r.offer.counts === .5 ? 'half' : Math.round(r.offer.counts * 100) + '%'}${until(r.offer)}. This is for a normal ${window(r.mins)}.`);
@@ -206,7 +208,7 @@ export function words(r) {
   if (figure && r.doubt?.usd > SOME * r.mix.reduce((n, m) => n + m.usd, 0)) notes.push('The plan may not include Fable, so the range allows for both.');
   const out = [...r.out.map(o => OUT[o.why]), ...(r.offplan ? [aside(r)] : [])];
   if (out.length) notes.push(`Left out: ${list(out)}.`);
-  return {state, text, notes, ...(figure ? {usd: figure, points: Math.round(r.points)} : {}), complete: complete(r)};
+  return {state, text, notes, ...(figure ? {usd: figure, points: Math.round(r.points), ...(through != null ? {through} : {})} : {}), complete: complete(r)};
 }
 
 // one answer for each account, by its tank
@@ -221,7 +223,10 @@ const warn = e => console.error('usage meter', e.code || e.name || 'failed');
 // The answer ends up in /state and on the page, so anything but the fields and types that words() gives is refused
 const only = (o, ...keys) => !!o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
 const short = (s, most) => typeof s === 'string' && s.length <= most, amount = n => Number.isFinite(n) && n >= 0;
-const line = w => (w?.state === 'ready' ? only(w, 'state', 'text', 'notes', 'usd', 'points', 'complete') && amount(w.points) && (only(w.usd, 'mid') || only(w.usd, 'low', 'high')) && Object.values(w.usd).every(amount)
+const ready = w => (Object.hasOwn(w, 'through')
+  ? only(w, 'state', 'text', 'notes', 'usd', 'points', 'complete', 'through') && stamp(w.through)
+  : only(w, 'state', 'text', 'notes', 'usd', 'points', 'complete'));
+const line = w => (w?.state === 'ready' ? ready(w) && amount(w.points) && (only(w.usd, 'mid') || only(w.usd, 'low', 'high')) && Object.values(w.usd).every(amount)
   : w?.state === 'measuring' && only(w, 'state', 'text', 'notes', 'complete')) && short(w.text, 300) && Array.isArray(w.notes) && w.notes.length <= 8 && w.notes.every(n => short(n, 300)) && typeof w.complete === 'boolean';
 function checked(text) {
   let all = null; try { all = JSON.parse(text); } catch {}

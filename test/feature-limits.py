@@ -503,6 +503,104 @@ class TestStore(Base):
 
 
 class TestCli(Base):
+    def test_muse_provider_time_is_required_even_when_allowance_is_unchanged(self):
+        now, since = CHECKED_MS + 1000, CHECKED_MS - 1000
+        source = ul.pseudonym(CANARY_ACCOUNT_ID, "muse")
+        block = {"usedPercent": 0, "resetsAtMs": RESETS_MS}
+        allowance = {"asOfMs": CHECKED_MS, "window": block, "weekly": block}
+        data = {"schemaVersion": 1, "allowance": allowance}
+        rows = ul.muse_rows(data, source, since, now)
+        self.assertEqual([(r[2], r[3], r[4], r[6]) for r in rows],
+                         [("session", 0, CHECKED_MS, 300), ("weekly", 0, CHECKED_MS, 10080)])
+        for bad in (None, {}, dict(allowance, asOfMs=since - 1), dict(allowance, asOfMs=now + 1),
+                    dict(allowance, weekly=dict(block, usedPercent=True)),
+                    dict(allowance, window=dict(block, resetsAtMs=now))):
+            self.assertEqual(ul.muse_rows(dict(data, allowance=bad), source, since, now), [])
+        self.assertEqual(ul.observations_from_payload(payload([dict(account(), limits=dict(
+            account()["limits"], unavailable=True))])), [])
+
+    def test_native_muse_stale_missing_wrong_instance_and_already_fresh(self):
+        from unittest.mock import patch
+        (self.home / "userdata").mkdir()
+        (self.home / "userdata/environment-id").write_text("fixture")
+        source = ul.pseudonym("fixture:muse", "muse")
+        other_source = ul.pseudonym("fixture:muse-alt", "muse")
+        def native(stamp, windows=None, instance="muse"):
+            return {"driver": "muse", "instanceId": instance, "limits": {"checkedAt": stamp,
+                    "windows": windows if windows is not None else [
+                        window("session", 25, resets=RESETS, mins=300, kind="session"),
+                        window("weekly", 40, resets=RESETS, mins=10080, kind="weekly"),
+                    ]}}
+        fallback_ok = {"schemaVersion": 1, "allowance": {
+            "asOfMs": CHECKED_3_MS,
+            "window": {"usedPercent": 11, "resetsAtMs": RESETS_MS},
+            "weekly": {"usedPercent": 91, "resetsAtMs": RESETS_MS},
+        }}
+        with patch.dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home)), patch.object(ul.time, "time", return_value=CHECKED_3_MS / 1000), \
+             patch.object(ul, "read_json", return_value={"schemaVersion": 1, "allowance": None}) as cli:
+            # Stale native on a non-default mapped account never runs the local CLI.
+            stale = {"providers": [native(CHECKED)]}
+            self.assertEqual(ul.fresh_rows(CHECKED_MS + 1, dict(stale, muse="a" * 20)), [])
+            cli.assert_not_called()
+            # Non-default mapped Muse instance with only one fresh window never misattributes local CLI.
+            partial_alt = {"providers": [native(CHECKED_3, [window("weekly", 40)], instance="muse-alt")], "muse": other_source}
+            self.assertEqual([(r[0], r[2], r[3]) for r in ul.fresh_rows(CHECKED_MS + 1, partial_alt)],
+                             [(other_source, "weekly", 40.0)])
+            cli.assert_not_called()
+            # Complete fresh native Muse reading (both session and weekly) skips fallback.
+            rows = ul.fresh_rows(CHECKED_MS + 1, {"providers": [native(CHECKED_3)], "muse": source})
+            self.assertEqual([(r[2], r[3], r[4]) for r in rows],
+                             [("session", 25.0, CHECKED_3_MS), ("weekly", 40.0, CHECKED_3_MS)])
+            cli.assert_not_called()
+            # Single fresh native Muse window + failed fallback attempts CLI and keeps valid fresh native row.
+            partial_weekly = {"providers": [native(CHECKED_3, [window("weekly", 40)])], "muse": source}
+            rows = ul.fresh_rows(CHECKED_MS + 1, partial_weekly)
+            self.assertEqual([(r[0], r[2], r[3], r[4]) for r in rows], [(source, "weekly", 40.0, CHECKED_3_MS)])
+            cli.assert_called_once()
+            self.assertEqual(cli.call_args.args[0], [str(self.home / ".local/bin/muse"), "usage", "--json"])
+            # Stale native for default Muse attempts fallback.
+            cli.reset_mock()
+            self.assertEqual(ul.fresh_rows(CHECKED_MS + 1, dict(stale, muse=source)), [])
+            cli.assert_called_once()
+        with patch.dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home)), patch.object(ul.time, "time", return_value=CHECKED_3_MS / 1000), \
+             patch.object(ul, "read_json", return_value=fallback_ok) as cli:
+            # Single fresh native weekly + successful fallback keeps native weekly, adds only session, no duplicates.
+            rows = ul.fresh_rows(CHECKED_MS + 1, {"providers": [native(CHECKED_3, [window("weekly", 40)])], "muse": source})
+            self.assertEqual([(r[0], r[2], r[3], r[4]) for r in rows], [
+                (source, "weekly", 40.0, CHECKED_3_MS),
+                (source, "session", 11.0, CHECKED_3_MS),
+            ])
+            cli.assert_called_once()
+            added, dup = ul.save(self.db, rows)
+            self.assertEqual((added, dup), (2, 0))
+            # Single fresh native session + successful fallback keeps native session, adds only weekly.
+            cli.reset_mock()
+            rows = ul.fresh_rows(CHECKED_MS + 1, {"providers": [native(CHECKED_3, [window("session", 25, mins=300)])], "muse": source})
+            self.assertEqual([(r[0], r[2], r[3], r[4]) for r in rows], [
+                (source, "session", 25.0, CHECKED_3_MS),
+                (source, "weekly", 91.0, CHECKED_3_MS),
+            ])
+            cli.assert_called_once()
+            # Fresh weekly + expired session triggers fallback and fills fresh session.
+            cli.reset_mock()
+            expired_session = window("session", 50, resets=CHECKED, mins=300)
+            rows = ul.fresh_rows(CHECKED_MS + 1, {"providers": [native(CHECKED_3, [expired_session, window("weekly", 40)])], "muse": source})
+            self.assertEqual([(r[0], r[2], r[3]) for r in rows], [
+                (source, "weekly", 40.0),
+                (source, "session", 11.0),
+            ])
+            cli.assert_called_once()
+            # Fresh non-default Muse account does not satisfy default Muse fallback check or absorb fallback rows.
+            cli.reset_mock()
+            rows = ul.fresh_rows(CHECKED_MS + 1, {"providers": [native(CHECKED_3, instance="muse-alt")], "muse": source})
+            self.assertEqual([(r[0], r[2], r[3]) for r in rows], [
+                (other_source, "session", 25.0),
+                (other_source, "weekly", 40.0),
+                (source, "session", 11.0),
+                (source, "weekly", 91.0),
+            ])
+            cli.assert_called_once()
+
     def test_cli_end_to_end_idempotent_and_private(self):
         proc, _ = self.run_cli("ok")
         self.assertEqual(proc.returncode, 0, proc.stderr)

@@ -27,6 +27,10 @@ You can opt in to starting a cleanup agent for confirmed [Lost luggage](docs/lug
 
 ## Find your way around
 
+Select the clock to choose a time zone or UTC. **Automatic** follows your device. The choice stays in this browser and changes which flights count as today. Elapsed times and subscription windows stay the same.
+
+Select **Radio** in the header to open the optional [Emergent.FM](https://emergent.fm/listen) tuner. It is off by default and makes no remote audio request until you press **Play**. You can switch among Emergent.FM's six live audio stations (**Lo-fi hip hop**, **Chillhop**, **Chillstep and downtempo**, **Ambient**, **Neoclassical piano** and **Christmas lo-fi**), adjust volume or mute, and keep playback running while moving between Tower, Board and Terminal. Your chosen station and volume stay in this browser without autoplaying on reload. Orbital Station is YouTube-only and is not included in the audio tuner.
+
 - [Since you left](docs/briefing.md) shows open questions, shared failures and changes since you last marked them seen.
 - [Clearance](docs/clearance.md) shows readiness for each pull request and how recent the local tests are.
 - [After landing](docs/after.md) follows checks, deployments and reverts after a merge.
@@ -137,9 +141,9 @@ It also sends how much is left of each subscription, when it refills, any credit
 
 The usage collector, where you install it, reads the logs of Claude Code and Codex. For each request it sends the time, the app, the model, effort and speed, the token counts, a scrambled request ID and a scrambled account ID, and whether that account is a guess. For each limit it sends the name, how much is left, when it refills, when that was read and the plan's code. It also says up to what time it has read everything. To learn which account is signed in, it opens the apps' sign-in and settings files, and T3 Code's settings to find those apps. It keeps its place in each log, past sign-ins and unsent usage on that machine, in `~/.local/share/meistermoto-usage`. It never sends prompts, replies, titles, folder names, commands, email addresses, project names, sign-in keys or credit balances.
 
-The tower reads pull requests, checks, Actions jobs and, where available, deployments and commit history from GitHub. It checks commit messages for revert notices and discards the messages. If you enable provider reports, the tower requests the selected public status summaries. The page loads its font from Google.
+The tower reads pull requests, checks, Actions jobs and, where available, deployments and commit history from GitHub. It checks commit messages for revert notices and discards the messages. If you enable provider reports, the tower requests the selected public status summaries. The page loads its font from Google. If you press **Play** in the header radio, the browser connects directly to the selected `https://stream.emergent.fm/` channel allowed by the dashboard's `media-src` policy; nothing is requested while the radio is off.
 
-Keep `tower.db` and `usage.db` in `~/.local/share/meistermoto` private, and the seven daily backups of each. The briefing adds a [limited history](docs/briefing.md#what-the-tower-keeps) with times, categories and hashed references. Each browser keeps its own marker, snoozes and notification setting. Alerts contain only a generic reminder to check the tower.
+Keep `tower.db` and `usage.db` in `~/.local/share/meistermoto` private, and the seven daily backups of each. The briefing adds a [limited history](docs/briefing.md#what-the-tower-keeps) with times, categories and hashed references. Each browser keeps its own marker, snoozes, notification setting, time zone choice, and radio station and volume. Alerts contain only a generic reminder to check the tower.
 
 ## How it works
 
@@ -206,6 +210,7 @@ Keep `tower.db` and `usage.db` in `~/.local/share/meistermoto` private, and the 
 
 ### Fuel
 
+- Choose **Refresh** in **Fuel** to request a usage check now. The tower also [checks usage every ten minutes](docs/usage-limits.md), even with the page closed. Not every provider can fetch fresh quotas on demand, and each gauge shows the last successful reading.
 - A tank is one account. Machines on the same account share it, and the newest reading counts.
 - Codex and Claude Code write down what's left as they work, so a gauge is as fresh as their last use. Accounts added in T3 Code are found through its settings. Antigravity is asked every five minutes with its own command, `agy usage --json`, on machines where it's signed in there. It doesn't say whose account it is, so two machines on one Antigravity account show as two tanks.
 - The reporter does not poll Grok or Muse. An optional tower setting, `MEISTERMOTO_FUEL_DIR`, reads local quota observations from `provider-bars.db` using a private `fuel-sources.json` map. It can show Muse and explicitly mapped Cursor sources labeled Grok Build. These gauges have no tower history.
