@@ -73,7 +73,7 @@ jobs:
           gh api "repos/${REPO}/contents/CHANGELOG.md?ref=${TARGET_SHA}" --jq '.content' \
             | tr -d '\n' \
             | base64 -d \
-            | python3 - "$EXPECTED_VERSION" >/dev/null <<'PY'
+            | python3 /dev/fd/3 "$EXPECTED_VERSION" >/dev/null 3<<'PY'
           import re
           import sys
 
@@ -188,7 +188,7 @@ jobs:
           gh api "repos/${REPO}/contents/CHANGELOG.md?ref=${TARGET_SHA}" --jq '.content' \
             | tr -d '\n' \
             | base64 -d \
-            | python3 - "$VERSION" > "$NOTES_FILE" <<'PY'
+            | python3 /dev/fd/3 "$VERSION" > "$NOTES_FILE" 3<<'PY'
           import re
           import sys
 

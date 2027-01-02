@@ -441,6 +441,15 @@ class BadRecords(Base):
 
 
 class CrossRun(Base):
+    def test_truncated_log_forgets_speed_and_resumes_at_zero(self):
+        p = self.dir / ".local/share/muse/sessions/2027/01/01" / PID / "session.jsonl"
+        write_lines(p, [muse_row(us(3000), 60, 1000)])
+        self.assertEqual(self.air.sample("muse", PID, M0, M0 + 3000)[0], 60)
+        p.write_text("")
+        self.assertIsNone(self.air.sample("muse", PID, M0, M0 + 4000))
+        write_lines(p, [muse_row(us(5000), 42, 1000)])
+        self.assertEqual(self.air.sample("muse", PID, M0, M0 + 5000)[0], 42)
+
     def test_first_poll_rejects_reply_ending_before_start_same_start_boundary(self):
         # A previous run's reply ends 2s before the job start: the first poll must not use it,
         # and neither may a later poll with the same start.

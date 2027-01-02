@@ -3883,7 +3883,7 @@ class ProviderAir:
             st["path"] = None
             self._forget(st)
             return None
-        if fs.st_size <= st["offset"] and st["inode"] in (None, (fs.st_dev, fs.st_ino)):
+        if fs.st_size == st["offset"] and st["inode"] in (None, (fs.st_dev, fs.st_ino)):
             # Nothing new to read: no open on this tick. A replaced or truncated file, and a
             # first look at a file that was already read to its end, still refreshes inode.
             if st["inode"] is None:
