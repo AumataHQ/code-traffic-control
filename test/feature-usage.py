@@ -1,4 +1,7 @@
-"""Collector integration tests. Only synthetic homes and a loopback tower."""
+"""Collector integration tests. Only synthetic homes and a loopback tower.
+
+SYNTHETIC_MARKER is a harmless canary value used only to exercise privacy filtering;
+it is not a credential or private data."""
 import contextlib
 import datetime
 import http.server
@@ -25,7 +28,7 @@ sys.path.insert(0, str(ROOT))
 import reporter
 import usage
 
-SECRET = "DO NOT EXPORT"
+SYNTHETIC_MARKER = "DO NOT EXPORT"  # Harmless synthetic canary marker, not a credential or private data.
 BASE = 1750000000000
 ACCOUNT = "example-account"
 ROW = set("k at app tank model effort speed input cached write5 write1 output source".split())
@@ -49,15 +52,15 @@ def append(path, *events):
 
 
 def assistant(mid="msg", output=7, at=1):
-    return dict(type="assistant", timestamp=iso(at), title=SECRET, sessionId=SECRET,
-                message=dict(id=mid, content=[dict(text=SECRET)], model="claude-example",
+    return dict(type="assistant", timestamp=iso(at), title=SYNTHETIC_MARKER, sessionId=SYNTHETIC_MARKER,
+                message=dict(id=mid, content=[dict(text=SYNTHETIC_MARKER)], model="claude-example",
                              usage=dict(input_tokens=4, cache_read_input_tokens=21,
                                         cache_creation_input_tokens=11, cache_creation=dict(ephemeral_1h_input_tokens=8),
                                         output_tokens=output, speed="fast")))
 
 
 def context(turn="turn", model="gpt-example"):
-    return dict(type="turn_context", payload=dict(turn_id=turn, model=model, effort="high", cwd=SECRET))
+    return dict(type="turn_context", payload=dict(turn_id=turn, model=model, effort="high", cwd=SYNTHETIC_MARKER))
 
 
 def event(kind, at=0, **kw):
@@ -148,7 +151,7 @@ class Collector(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.state = self.home / "meter"
-        self.cc = self.home / ".claude" / "projects" / SECRET / "main.jsonl"
+        self.cc = self.home / ".claude" / "projects" / SYNTHETIC_MARKER / "main.jsonl"
         self.cx = self.home / ".codex" / "sessions" / "2025/06/16/rollout-fixture.jsonl"
         self.auth = self.home / ".codex" / "auth.json"
         self.t3 = self.home / ".t3"
@@ -659,21 +662,21 @@ scanner.scan()
         self.assertFalse(any(usage.claude_bars(cache, None, BASE)))
 
     def test_fuel_privacy_and_precision(self):
-        write(self.auth, dict(tokens=dict(account_id=ACCOUNT, email=SECRET + "@example.org")))
+        write(self.auth, dict(tokens=dict(account_id=ACCOUNT, email=SYNTHETIC_MARKER + "@example.org")))
         write(self.home / ".claude.json", dict(
-            oauthAccount=dict(accountUuid=ACCOUNT, organizationRateLimitTier="tier_a", emailAddress=SECRET),
+            oauthAccount=dict(accountUuid=ACCOUNT, organizationRateLimitTier="tier_a", emailAddress=SYNTHETIC_MARKER),
             cachedUsageUtilization=dict(accountUuid=ACCOUNT, fetchedAtMs=BASE,
                 utilization=dict(limits=[dict(kind="weekly_all", group="week", percent=8, percent_precise=8.125,
                                              resets_at=iso(1000)), dict(kind="weekly", percent=12,
                                              scope=dict(model=dict(display_name="Opus")))]))))
         self.observe()
-        sample = assistant(SECRET)
-        sample["message"]["model"] = "model/" + SECRET
-        sample["message"]["usage"]["speed"] = "odd " + SECRET
-        append(self.cc, dict(type="user", message=dict(content=SECRET)), sample)
-        append(self.cx, dict(type="response_item", payload=dict(command=SECRET)),
-               dict(type="session_meta", payload=dict(id=SECRET, creator_account_id=ACCOUNT)),
-               context(SECRET, "gpt-" + SECRET), token())
+        sample = assistant(SYNTHETIC_MARKER)
+        sample["message"]["model"] = "model/" + SYNTHETIC_MARKER
+        sample["message"]["usage"]["speed"] = "odd " + SYNTHETIC_MARKER
+        append(self.cc, dict(type="user", message=dict(content=SYNTHETIC_MARKER)), sample)
+        append(self.cx, dict(type="response_item", payload=dict(command=SYNTHETIC_MARKER)),
+               dict(type="session_meta", payload=dict(id=SYNTHETIC_MARKER, creator_account_id=ACCOUNT)),
+               context(SYNTHETIC_MARKER, "gpt-" + SYNTHETIC_MARKER), token())
         self.scan()
         rows = {r["app"]: r for r in self.pending()}
         live = {b["part"]: b for b in self.pending("s")}
@@ -695,7 +698,7 @@ scanner.scan()
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         for path in self.state.iterdir():
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertNotIn(SECRET.encode(), path.read_bytes())
+            self.assertNotIn(SYNTHETIC_MARKER.encode(), path.read_bytes())
             self.assertNotIn(ACCOUNT.encode(), path.read_bytes())
             self.assertNotIn(b"123456.789", path.read_bytes())
         with fake_tower() as tower:
@@ -707,14 +710,14 @@ scanner.scan()
             self.assertNotIn("unsure", rows["claude"])
             self.assertNotIn("unsure", rows["codex"])
             self.assertTrue(all(set(b) == BAR for b in data["bars"]))
-            self.assertNotIn(SECRET, json.dumps(data))
+            self.assertNotIn(SYNTHETIC_MARKER, json.dumps(data))
             self.assertNotIn(ACCOUNT, json.dumps(data))
             self.assertNotIn("123456.789", json.dumps(data))
             append(self.cc, b'{"usage":"DO NOT EXPORT"\n')
             result = subprocess.run([sys.executable, "-I", "usage.py", "--once"], capture_output=True, check=True,
                                     env=dict(os.environ, MEISTERMOTO_TOWER=tower.url))
             self.assertEqual(len(tower.received), 1)
-            self.assertNotIn(SECRET.encode(), result.stdout + result.stderr)
+            self.assertNotIn(SYNTHETIC_MARKER.encode(), result.stdout + result.stderr)
             self.assertEqual(result.stderr.strip(), b"JSONDecodeError")
             summary = json.loads(result.stdout)
             self.assertEqual(summary["rows"], 2)
@@ -725,7 +728,7 @@ scanner.scan()
     def test_claude_stream_resume_fork_subagent_and_reinstall(self):
         append(self.cc, assistant(output=1), assistant(output=6), assistant(output=2))
         fork = self.cc.with_name("fork.jsonl")
-        append(fork, dict(assistant(output=7, at=9), forkedFrom=SECRET), assistant("other"))
+        append(fork, dict(assistant(output=7, at=9), forkedFrom=SYNTHETIC_MARKER), assistant("other"))
         append(self.cc.parent / "subagents" / "child.jsonl", assistant("child"))
         self.scan()
         rows = self.pending()
@@ -865,7 +868,7 @@ scanner.scan()
         write(self.auth, dict(tokens=dict(account_id=ACCOUNT)))
         self.observe()
         sample = token()
-        sample["payload"]["rate_limits"]["primary"]["resets_at"] = SECRET
+        sample["payload"]["rate_limits"]["primary"]["resets_at"] = SYNTHETIC_MARKER
         sample["payload"]["account_id"] = ACCOUNT
         append(self.cx, sample)
         write(self.home / ".claude.json", dict(cachedUsageUtilization=dict(
@@ -882,9 +885,9 @@ scanner.scan()
             self.assertIsNone(b["resets"])
 
     def test_t3_custom_homes_shared_and_switched_accounts(self):
-        custom = self.home / SECRET
+        custom = self.home / SYNTHETIC_MARKER
         write(self.t3 / "userdata/settings.json", dict(providerInstances={
-            "x": dict(driver="codex", config=dict(homePath=str(custom)), displayName=SECRET)}))
+            "x": dict(driver="codex", config=dict(homePath=str(custom)), displayName=SYNTHETIC_MARKER)}))
         write(custom / "auth.json", dict(tokens=dict(account_id="first")))
         path = custom / "sessions" / "a.jsonl"
         append(path, context(), token(limits=False))
@@ -917,19 +920,19 @@ scanner.scan()
         write(self.auth, dict(tokens=dict(account_id="owner")))
         alt = self.home / ".codex-other"
         write(alt / "auth.json", dict(tokens=dict(account_id="alternate")))
-        append(self.cx, dict(type="session_meta", payload=dict(id=SECRET)), token())
+        append(self.cx, dict(type="session_meta", payload=dict(id=SYNTHETIC_MARKER)), token())
         (alt / "sessions").symlink_to(self.auth.parent / "sessions", target_is_directory=True)
         for path, delta in ((self.auth.parent, -3600), (alt, 60)):
             with contextlib.closing(sqlite3.connect(path / "state_5.sqlite")) as index:
                 index.execute("create table threads(id,updated_at)")
-                index.execute("insert into threads values(?,?)", (SECRET, BASE // 1000 + delta))
+                index.execute("insert into threads values(?,?)", (SYNTHETIC_MARKER, BASE // 1000 + delta))
                 index.commit()
         self.scan()
         self.assertEqual(self.pending()[0]["tank"], usage.tank("codex", "alternate"))
         self.assertTrue(self.pending()[0]["unsure"])
         self.assertFalse(list(alt.glob("*.sqlite-*")))
         for path in self.state.iterdir():
-            self.assertNotIn(SECRET.encode(), path.read_bytes())
+            self.assertNotIn(SYNTHETIC_MARKER.encode(), path.read_bytes())
 
     def test_unique_bar_anchor_read_later_and_restart(self):
         write(self.auth, dict(tokens=dict(account_id="known")))
@@ -980,7 +983,7 @@ scanner.scan()
         append(older, assistant("old", 10))
         os.utime(older, (1, 1))
         huge = assistant("huge", 20)
-        huge["message"]["content"] = [dict(text='["\\]' * 200000 + SECRET)]
+        huge["message"]["content"] = [dict(text='["\\]' * 200000 + SYNTHETIC_MARKER)]
         partial = usage.pack(assistant("partial", 30)).encode()
         append(self.cc, huge, partial[:99])
         self.assertIsNone(self.scanner.scan())
@@ -1179,7 +1182,7 @@ scanner.scan()
         self.scan()
         with fake_tower() as tower, contextlib.redirect_stderr(io.StringIO()) as log:
             sender = usage.Sender(self.db, tower.url)
-            tower.wrong = SECRET
+            tower.wrong = SYNTHETIC_MARKER
             sender.send(usage.now(), BASE)
             self.assertEqual(len(self.pending()), 1)
             sender.send(usage.now(), BASE)
@@ -1206,7 +1209,7 @@ scanner.scan()
             self.assertNotIn("caught", tower.received[-1][1])
             sender.send(t + 7200500, BASE + 7200000)
             self.assertEqual(tower.received[-1][1]["caught"], BASE + 7200000)
-            self.assertNotIn(SECRET, log.getvalue())
+            self.assertNotIn(SYNTHETIC_MARKER, log.getvalue())
 
     def test_kill_after_commit_before_ack(self):
         # Real child, SQLite WAL and HTTP. The tower commits the first batch
@@ -1224,7 +1227,7 @@ scanner.scan()
                 proc.kill()
                 out, err = proc.communicate(timeout=5)
                 tower.reply.set()
-            self.assertNotIn(SECRET.encode(), out + err)
+            self.assertNotIn(SYNTHETIC_MARKER.encode(), out + err)
             self.assertEqual(len(self.pending()), 1207)
             self.assertEqual(len(tower.rows), 1000)
             proc = start()
@@ -1239,7 +1242,7 @@ scanner.scan()
                 for _, d in tower.received:
                     self.assertLessEqual(len(d["rows"]), 1000)
                     self.assertLess(len(usage.pack(d)), 4000000)
-                    self.assertNotIn(SECRET, usage.pack(d))
+                    self.assertNotIn(SYNTHETIC_MARKER, usage.pack(d))
             finally:
                 proc.terminate()
                 out, err = proc.communicate(timeout=5)
@@ -1279,10 +1282,10 @@ scanner.scan()
         with fake_tower() as tower, contextlib.redirect_stderr(io.StringIO()), patch.object(usage, "ERROR_LOG", str(log)):
             log.write_bytes(b"\n" * 32767)
             sender = usage.Sender(self.db, tower.url, str(contact))
-            with patch.object(sender.opener, "open", side_effect=ConnectionRefusedError(SECRET)):
+            with patch.object(sender.opener, "open", side_effect=ConnectionRefusedError(SYNTHETIC_MARKER)):
                 sender.send(0)
             self.assertEqual(contact.read_text().strip(), "%s offline" % os.getpid())
-            tower.wrong = SECRET
+            tower.wrong = SYNTHETIC_MARKER
             sender.send(sender.next)
             self.assertEqual(contact.read_text().strip(), "%s rejected" % os.getpid())
             tower.wrong = None

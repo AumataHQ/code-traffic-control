@@ -1,4 +1,7 @@
-"""Synthetic T3 projections, Claude notes and Codex rollouts. Never use the machine's records."""
+"""Synthetic T3 projections, Claude notes and Codex rollouts. Never use the machine's records.
+
+SYNTHETIC_MARKER is a harmless canary value used only to exercise privacy filtering;
+it is not a credential or private data."""
 import json, os, sqlite3, sys, tempfile, time, unittest
 from pathlib import Path
 
@@ -8,7 +11,7 @@ os.environ.update(HOME=home.name, T3CODE_HOME=home.name, MEISTERMOTO_T3_DB=str(r
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import reporter as r
 
-secret = "PRIVATE-CREW-TEXT"
+SYNTHETIC_MARKER = "synthetic-privacy-canary-crew"  # Synthetic test marker, not a credential.
 base = time.time() - 3600
 def at(n): return r.iso(base + n)
 def add(path, *items):
@@ -46,13 +49,13 @@ class TestCrew(unittest.TestCase):
 
     def child(self, sub, target, status="running", parent="root-node", th="plane", **p):
         self.db.execute(f"insert into {r.T}subagents values(?,?,?,?,?,?,?,?,?)",
-                        (th, target, sub, status, at(10), json.dumps(dict(prompt=secret, **p)), th+"1", parent, at(1)))
+                        (th, target, sub, status, at(10), json.dumps(dict(prompt=SYNTHETIC_MARKER, **p)), th+"1", parent, at(1)))
 
     def item(self, n, kind="command_execution", th="plane", status="completed", run="plane1", node=None, parent=None, name=None, **p):
         if kind == "command_execution":
-            p.setdefault("input", "npm test " + secret)
+            p.setdefault("input", "npm test " + SYNTHETIC_MARKER)
             p.setdefault("exitCode", 1)
-            p.setdefault("output", secret)
+            p.setdefault("output", SYNTHETIC_MARKER)
         p["status"] = status
         return self.db.execute(f"insert into {r.T}turn_items values(?,?,?,?,?,?,?,?,?)",
             (th, kind, at(n), json.dumps(p), status, run, node, parent, name)).lastrowid
@@ -60,7 +63,7 @@ class TestCrew(unittest.TestCase):
     def jobs(self):
         local = self.tower.report()["jobs"]
         clean = r.Work().add(local)
-        self.assertNotIn(secret, json.dumps(clean))
+        self.assertNotIn(SYNTHETIC_MARKER, json.dumps(clean))
         self.assertNotIn("_turn_wrote", json.dumps(clean))
         self.assertEqual(len(clean), 2)
         return {j["id"]: j for j in local}
@@ -68,7 +71,7 @@ class TestCrew(unittest.TestCase):
     def test_t3(self):
         self.t3()
         self.child("a", "inside", "waiting", role="review")
-        self.child("b", "more", parent="a", role=secret)
+        self.child("b", "more", parent="a", role=SYNTHETIC_MARKER)
         self.child("c", "other")  # already has its own flight
         self.child("d", "done", "completed")
         self.item(1, "subagent", node="a", name="item-a")
@@ -134,7 +137,7 @@ class TestCrew(unittest.TestCase):
             ("wait", {"childThreadId": "other"}, True)
         ], 5):
             self.item(n, "dynamic_tool", status="running", toolName="mcp__t3_code_direct__delegate_task",
-                      input={"task": secret, "mode": mode}, output=[{"type": "inputText", "text": json.dumps(result)}])
+                      input={"task": SYNTHETIC_MARKER, "mode": mode}, output=[{"type": "inputText", "text": json.dumps(result)}])
             self.assertEqual(self.jobs()["other"].get("crew", {}).get("awaited", False), active)
             self.db.execute(f"update {r.T}turn_items set status='completed',updated_at=? where status='running'", (at(n),))
             self.assertNotIn("awaited", self.jobs()["other"].get("crew", {}))
@@ -260,37 +263,37 @@ class TestCrew(unittest.TestCase):
         def call(n, name, **args):
             return part(n, "assistant", {"type": "tool_use", "id": str(n), "name": name, "input": args})
         def result(n, failed=True):
-            return part(n, "user", {"type": "tool_result", "tool_use_id": str(n), "is_error": failed, "content": secret})
+            return part(n, "user", {"type": "tool_result", "tool_use_id": str(n), "is_error": failed, "content": SYNTHETIC_MARKER})
         add(parent, part(0, "user", {"type": "text", "text": "A job"}), call(1, "TaskOutput", task_id="one", block=True))
         def helper(i, **meta):
             path = parent.with_suffix("") / f"subagents/agent-{i}.jsonl"
-            add(path, part(1, "user", {"type": "text", "text": secret}))
-            path.with_suffix(".meta.json").write_text(json.dumps({"description": secret, **meta}))
+            add(path, part(1, "user", {"type": "text", "text": SYNTHETIC_MARKER}))
+            path.with_suffix(".meta.json").write_text(json.dumps({"description": SYNTHETIC_MARKER, **meta}))
             return path
         h = helper("one", agentType="Explore")
-        helper("two", parentAgentId="one", agentType=secret)
+        helper("two", parentAgentId="one", agentType=SYNTHETIC_MARKER)
         app = r.Claude()
         def look():
             jobs = r.Work().add(app.jobs(at(-100)))
-            self.assertNotIn(secret, json.dumps(jobs))
+            self.assertNotIn(SYNTHETIC_MARKER, json.dumps(jobs))
             return jobs[0]["crew"]
-        for n in range(2, 5): add(h, call(n, "Bash", command="npm test " + secret), result(n))
+        for n in range(2, 5): add(h, call(n, "Bash", command="npm test " + SYNTHETIC_MARKER), result(n))
         c = look()
         a, b = c["members"]
         self.assertEqual((c["waiting"], b["parent"], a["role"], a["repeat"]), (a["id"], a["id"], "explore", 3))
         self.assertNotIn("activity", b)
-        add(parent, call(20, "Bash", command=secret), result(20, False))
+        add(parent, call(20, "Bash", command=SYNTHETIC_MARKER), result(20, False))
         c = look()
         self.assertEqual((c["activity"], c["waiting"]), ("command", a["id"]))
         for n in range(5, 10): add(h, call(n, "Bash", command="gh pr checks"), result(n))
         self.assertEqual(look(), c)
-        add(h, call(10, "Edit", file_path=secret, new_string=secret), result(10, False))
+        add(h, call(10, "Edit", file_path=SYNTHETIC_MARKER, new_string=SYNTHETIC_MARKER), result(10, False))
         self.assertNotIn("repeat", look()["members"][0])
         add(parent, result(1, False))
         self.assertNotIn("waiting", look())
         h.write_text("")  # truncated file
         self.assertNotIn("activity", look()["members"][0])
-        add(h, {"type": "user", "message": {"content": secret * 40000}}, call(12, "Read", file_path=secret), result(12, False))
+        add(h, {"type": "user", "message": {"content": SYNTHETIC_MARKER * 40000}}, call(12, "Read", file_path=SYNTHETIC_MARKER), result(12, False))
         self.assertEqual(look()["members"][0]["activity"], "read")
         for i in range(35): helper(str(i), finished=True)
         members = look()["members"]
@@ -314,29 +317,29 @@ class TestCrew(unittest.TestCase):
         def make(i, parent=None):
             f = path / (i + ".jsonl")
             src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": parent}}}) if parent else "vscode"
-            db.execute("insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?)", (i, str(f), "", secret if parent else "A job", "codex", home.name, "", "", time.time(), "subagent" if parent else "user", src, "Codex"))
+            db.execute("insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?)", (i, str(f), "", SYNTHETIC_MARKER if parent else "A job", "codex", home.name, "", "", time.time(), "subagent" if parent else "user", src, "Codex"))
             add(f, ev(0, "task_started"))
             return f
         lead, h, sub = make("p"), make("h", "p"), make("b", "h")
         app = r.Codex()
         def look():
             jobs = r.Work().add(app.jobs(at(-100)))
-            self.assertNotIn(secret, json.dumps(jobs))
+            self.assertNotIn(SYNTHETIC_MARKER, json.dumps(jobs))
             self.assertEqual(len(jobs), 1)
             return jobs[0]
         add(lead, ev(1, "function_call", call_id="wait", name="wait_agent", arguments='{"ids":["h"]}'))
         add(h, ev(2, "collab_waiting_begin", receiver_thread_ids=["b"]))
-        def fail(n, cmd=secret):
+        def fail(n, cmd=SYNTHETIC_MARKER):
             add(sub, ev(n, "function_call", name="exec_command", call_id=str(n), arguments=json.dumps({"cmd": cmd})),
-                ev(n, "function_call_output", call_id=str(n), output="Wall time: 1 second\nProcess exited with code 1\nOutput:\n" + secret))
+                ev(n, "function_call_output", call_id=str(n), output="Wall time: 1 second\nProcess exited with code 1\nOutput:\n" + SYNTHETIC_MARKER))
         for n in range(3, 6): fail(n)
         c = look()["crew"]
         a, b = c["members"]
         self.assertEqual((c["waiting"], a["waiting"], b["parent"], b["repeat"]), (a["id"], b["id"], a["id"], 3))
         self.assertEqual(look()["crew"], c)
-        add(lead, ev(6, "function_call_output", call_id="wait", output=secret))
+        add(lead, ev(6, "function_call_output", call_id="wait", output=SYNTHETIC_MARKER))
         add(h, ev(6, "collab_waiting_end"))
-        add(sub, ev(7, "patch_apply_end", success=True, changes={secret: secret}))
+        add(sub, ev(7, "patch_apply_end", success=True, changes={SYNTHETIC_MARKER: SYNTHETIC_MARKER}))
         c = look()["crew"]
         self.assertNotIn("waiting", c)
         self.assertNotIn("waiting", c["members"][0])
@@ -363,25 +366,25 @@ class TestCrew(unittest.TestCase):
     def test_codex_results(self):
         a = r.Activity()
         def start(i):
-            a.codex(at(i), {"type": "function_call", "call_id": i, "name": "exec_command", "arguments": json.dumps({"cmd": "npm test " + secret})})
+            a.codex(at(i), {"type": "function_call", "call_id": i, "name": "exec_command", "arguments": json.dumps({"cmd": "npm test " + SYNTHETIC_MARKER})})
         def finish(i, output):
             a.codex(at(50), {"type": "function_call_output", "call_id": i, "output": output})
-        for i, output in enumerate(("Exit code: 1\nWall time: 1 second\nOutput:\n" + secret,
-                {"metadata": {"exit_code": 1}, "output": secret},
-                json.dumps({"metadata": {"exit_code": 1}, "output": secret}))):
+        for i, output in enumerate(("Exit code: 1\nWall time: 1 second\nOutput:\n" + SYNTHETIC_MARKER,
+                {"metadata": {"exit_code": 1}, "output": SYNTHETIC_MARKER},
+                json.dumps({"metadata": {"exit_code": 1}, "output": SYNTHETIC_MARKER}))):
             start(i)
             finish(i, output)
         self.assertEqual(a.last["repeat"], 3)
         for i in range(3, 6):
             start(i)
-            finish(i, "Chunk ID: a123\nWall time: 1 second\nProcess running with session ID 12345\nOutput:\n" + secret)
+            finish(i, "Chunk ID: a123\nWall time: 1 second\nProcess running with session ID 12345\nOutput:\n" + SYNTHETIC_MARKER)
             self.assertEqual(a.last["outcome"], "running")
             for j in range(2):
                 token = f"poll-{i}-{j}"
                 a.codex(at(10), {"type": "function_call", "name": "write_stdin", "arguments": '{"session_id":12345,"chars":""}', "call_id": token})
                 finish(token, "Process running with session ID 12345" if j == 0 else "Process exited with code 1")
             self.assertEqual(a.last["repeat"], i + 1)
-            a.codex(at(50), {"type": "exec_command_end", "call_id": i, "command": "npm test " + secret, "exit_code": 1})
+            a.codex(at(50), {"type": "exec_command_end", "call_id": i, "command": "npm test " + SYNTHETIC_MARKER, "exit_code": 1})
             self.assertEqual(a.last["repeat"], i + 1)
         start(6)
         finish(6, "Process running with session ID 456")
@@ -395,7 +398,7 @@ class TestCrew(unittest.TestCase):
         finish(8, "Exit code: 0\nOutput:\nExit code: 1")
         self.assertEqual(a.last["outcome"], "ok")
         self.assertNotIn("repeat", a.last)
-        self.assertNotIn(secret, str(vars(a)))
+        self.assertNotIn(SYNTHETIC_MARKER, str(vars(a)))
 
     def test_ancestors(self):
         a = r.Activity()
@@ -422,19 +425,19 @@ class TestCrew(unittest.TestCase):
         self.assertNotIn("repeat", a.last)
         for i in range(3):
             c = "patch-" + str(i)
-            a.codex(at(6), {"type": "custom_tool_call", "name": "apply_patch", "call_id": c, "input": secret})
-            a.codex(at(7), {"type": "patch_apply_end", "call_id": c, "success": False, "changes": {"a": secret}})
+            a.codex(at(6), {"type": "custom_tool_call", "name": "apply_patch", "call_id": c, "input": SYNTHETIC_MARKER})
+            a.codex(at(7), {"type": "patch_apply_end", "call_id": c, "success": False, "changes": {"a": SYNTHETIC_MARKER}})
             a.codex(at(8), {"type": "item_completed", "item": {"type": "FileChange", "id": c, "status": "failed"}})
             a.codex(at(9), {"type": "custom_tool_call_output", "call_id": c, "output": {"metadata": {"exit_code": 1}}})
         self.assertEqual((a.last["activity"], a.last["repeat"]), ("edit", 3))
         a.codex(at(10), {"type": "patch_apply_end", "success": True})
         for i in range(3):
-            end = {"type": "patch_apply_end", "call_id": "end-" + str(i), "changes": {"a": secret}, "success": False}
+            end = {"type": "patch_apply_end", "call_id": "end-" + str(i), "changes": {"a": SYNTHETIC_MARKER}, "success": False}
             a.codex(at(11), end)
             a.codex(at(11), end)
         self.assertEqual(a.last["repeat"], 3)
-        self.assertNotIn(secret, str(vars(a)))
-        for _ in range(4): a.codex(at(12), {"type": "patch_apply_end", "success": False, "changes": {"a": secret}})
+        self.assertNotIn(SYNTHETIC_MARKER, str(vars(a)))
+        for _ in range(4): a.codex(at(12), {"type": "patch_apply_end", "success": False, "changes": {"a": SYNTHETIC_MARKER}})
         self.assertNotIn("repeat", a.last)
 
     def test_attempts(self):
@@ -468,7 +471,7 @@ class TestCrew(unittest.TestCase):
         for _ in range(5): a.t3(at(6), "command_execution", {"status": "failed"})
         self.assertNotIn("repeat", a.last)
         job = {"runs": [{"status": "running"}]}
-        r.crew(job, a, [(i, None, "working", secret, a) for i in range(600)])
+        r.crew(job, a, [(i, None, "working", SYNTHETIC_MARKER, a) for i in range(600)])
         self.assertEqual((job["helpers"], len(job["crew"]["members"])), (500, 32))
 
     def test_duplicate_and_concurrent_records(self):
@@ -476,14 +479,14 @@ class TestCrew(unittest.TestCase):
         for _ in range(4):
             a.codex(at(1), {"type": "exec_command_end", "call_id": "one", "command": ["npm", "test"], "exit_code": 1})
         self.assertNotIn("repeat", a.last)
-        for n in range(5): a.begin(at(2), n, "Bash", {"command": secret})
+        for n in range(5): a.begin(at(2), n, "Bash", {"command": SYNTHETIC_MARKER})
         for n in range(5): a.finish(at(3), n, "failed")
         self.assertNotIn("repeat", a.last)
         for n in range(5):
             a.codex(at(4), {"type": "function_call", "name": "exec_command", "call_id": n + 5, "arguments": '{"cmd":"npm test"}'})
             a.codex(at(5), {"type": "function_call_output", "call_id": n + 5, "output": "Output:\nProcess exited with code 1"})
         self.assertNotIn("repeat", a.last)
-        self.assertNotIn(secret, str(vars(a)))
+        self.assertNotIn(SYNTHETIC_MARKER, str(vars(a)))
 
 
 if __name__ == "__main__":

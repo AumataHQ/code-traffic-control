@@ -1,5 +1,8 @@
 """Synthetic ProviderAir tests in a throwaway home: privacy, clocks, duplicates, bad input.
 
+SYNTHETIC_MARKER is a harmless canary value used only to exercise privacy filtering;
+it is not a credential or private data.
+
 Run: python3 -I test/feature-air-providers.py
 """
 import builtins, io, json, os, shutil, stat, sys, tempfile, time, unittest
@@ -17,7 +20,7 @@ from reporter import ProviderAir  # noqa: E402
 
 T0 = 1_800_000_000_000_000  # microseconds; 1.8e15
 M0 = T0 // 1000             # same instant in ms
-SECRET = "PRIVATE-AIR-PROVIDER-CONTENT-DO-NOT-SEND"
+SYNTHETIC_MARKER = "synthetic-privacy-canary-air-provider"  # Synthetic test marker, not a credential.
 PID = "synthetic-session-0001"
 
 
@@ -32,7 +35,7 @@ def muse_row(recorded_us, out, dur_ms, reasoning=0, run="run-1", kind="model_com
            "payload": {"kind": "run", "run_id": run,
                        "event": {"kind": kind, "duration_ms": dur_ms, "finish_reason": finish,
                                  "usage": {"input_tokens": 999, "output_tokens": out, "reasoning_tokens": reasoning},
-                                 "text": SECRET}}}
+                                 "text": SYNTHETIC_MARKER}}}
     if extra:
         row.update(extra)
     return row
@@ -47,7 +50,7 @@ def grok_row(timestamp_us, out, api_ms, reasoning=0, sid=PID, prompt="p-1", kind
         usage.update(usage_extra)
 
     upd = {"sessionUpdate": session_update or kind, "prompt_id": prompt, "usage": usage,
-           "text": SECRET}
+           "text": SYNTHETIC_MARKER}
     row = {"timestamp": stamp_s if stamp_s is not None else timestamp_us // 1_000_000,
            "timestamp_us": timestamp_us, "method": method,
            "params": {"sessionId": sid, "update": upd}}
@@ -356,7 +359,7 @@ class Safety(Base):
         got = self.air.sample("muse", PID, ms_of(T0), ms_of(T0) + 5000)
         self.assertEqual(got, (60, "reply", int(ms_of(T0)) + 5000))
         flat = json.dumps(got)
-        for bad in (SECRET, str(self.dir), PID, "output_tokens", "recorded_at"):
+        for bad in (SYNTHETIC_MARKER, str(self.dir), PID, "output_tokens", "recorded_at"):
             self.assertNotIn(bad, flat)
         # the result tuple contains exactly three plain scalars, nothing else
         self.assertTrue(all(isinstance(x, (int, str)) for x in got))
@@ -485,7 +488,7 @@ class CrossRun(Base):
         # Append more than MAX_SCAN of filler in one go. The old sample must not survive,
         # and no partial line from the scan boundary may be parsed.
         with p.open("a") as f:
-            line = (json.dumps({"padding": SECRET}) + "\n")
+            line = (json.dumps({"padding": SYNTHETIC_MARKER}) + "\n")
             for _ in range((ap.PROV_AIR_MAX_SCAN // len(line)) + 4):
                 f.write(line)
         self.assertIsNone(self.air.sample("muse", PID, ms_of(T0), ms_of(T0) + 4000))

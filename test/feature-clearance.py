@@ -3,7 +3,7 @@ import json, runpy, shutil, subprocess, sys, unittest
 from pathlib import Path
 
 fixtures = runpy.run_path(str(Path(__file__).with_name("feature-crew.py")))
-r, root, add, at, secret = (fixtures[k] for k in ("r", "root", "add", "at", "secret"))
+r, root, add, at, SYNTHETIC_MARKER = (fixtures[k] for k in ("r", "root", "add", "at", "SYNTHETIC_MARKER"))
 
 
 def local(label, n, result="passed", edits=0, run=1):
@@ -23,15 +23,15 @@ class TestClearance(unittest.TestCase):
         self.assertNotIn("local", f.jobs()["plane"])
         f.item(1, node="inside", input="pytest", exitCode=0)
         self.assertNotIn("local", f.jobs()["plane"])
-        f.item(2, input="/bin/bash -lc 'TMPDIR=/var/tmp npm test -- " + secret + "'", exitCode=0)
-        f.item(3, "file_change", fileName=secret)
-        f.item(4, "file_change", node="helper", fileName=secret)
+        f.item(2, input="/bin/bash -lc 'TMPDIR=/var/tmp npm test -- " + SYNTHETIC_MARKER + "'", exitCode=0)
+        f.item(3, "file_change", fileName=SYNTHETIC_MARKER)
+        f.item(4, "file_change", node="helper", fileName=SYNTHETIC_MARKER)
         f.item(5, node="helper")
         f.item(6, input="git status")
         self.assertEqual(f.jobs()["plane"]["local"], local("npm test", 2, edits=1))
         self.assertEqual(f.jobs()["plane"]["local"], local("npm test", 2, edits=1))
         f.item(7, input="go test ./...", exitCode=1)
-        f.item(8, "file_change", fileName=secret)
+        f.item(8, "file_change", fileName=SYNTHETIC_MARKER)
         f.db.execute(f"update {r.T}runs set status='completed',completed_at=? where thread_id='plane'", (at(9),))
         self.assertEqual(f.jobs()["plane"]["local"], local("go test", 7, "failed", 1))
         self.assertEqual(f.jobs()["plane"]["local"], local("go test", 7, "failed", 1))
@@ -42,7 +42,7 @@ class TestClearance(unittest.TestCase):
         f.db.execute(f"update {r.T}turn_items set updated_at=?, status='completed',payload_json=? where run_id='plane2'",
                      (at(12), json.dumps(dict(input="python3 -m pytest -q", exitCode=0))))
         self.assertEqual(f.jobs()["plane"]["local"], local("pytest", 12, run=2))
-        f.item(13, run="plane2", output=secret * 5000)
+        f.item(13, run="plane2", output=SYNTHETIC_MARKER * 5000)
         self.assertNotIn("local", f.jobs()["plane"])
 
     def test_claude(self):
@@ -52,22 +52,22 @@ class TestClearance(unittest.TestCase):
         def call(i, name="Bash", **args):
             return dict(type="tool_use", id=str(i), name=name, input=args)
         def result(i, **fields):
-            return dict(type="tool_result", tool_use_id=str(i), content=secret + " Exit code: 0", **fields)
+            return dict(type="tool_result", tool_use_id=str(i), content=SYNTHETIC_MARKER + " Exit code: 0", **fields)
         s, app = r.Session(path), r.Claude()
         def look():
             app.read(s)
             j = s.job("agent", at(-1))
             app.with_crew(s, j, False)
-            self.assertNotIn(secret, json.dumps(r.Work().add([j])))
+            self.assertNotIn(SYNTHETIC_MARKER, json.dumps(r.Work().add([j])))
             return j.get("local")
         add(path, msg(0, "user", {"type": "text", "text": "Job"}),
-            msg(1, "assistant", call(1, command="pytest " + secret)),
+            msg(1, "assistant", call(1, command="pytest " + SYNTHETIC_MARKER)),
             msg(2, "user", result(1, is_error=False)))
         self.assertEqual(look(), local("pytest", 2, "unknown"))
-        add(path, msg(3, "assistant", call(3, command="python -m unittest " + secret)),
-            msg(4, "user", result(3, is_error=False), toolUseResult={"exitCode": 0, "stdout": secret}),
-            msg(5, "assistant", call(5, "Edit", file_path=secret)), msg(6, "user", result(5, is_error=False)),
-            msg(7, "assistant", call(7, "Write", file_path=secret)), msg(8, "user", result(7, is_error=True)),
+        add(path, msg(3, "assistant", call(3, command="python -m unittest " + SYNTHETIC_MARKER)),
+            msg(4, "user", result(3, is_error=False), toolUseResult={"exitCode": 0, "stdout": SYNTHETIC_MARKER}),
+            msg(5, "assistant", call(5, "Edit", file_path=SYNTHETIC_MARKER)), msg(6, "user", result(5, is_error=False)),
+            msg(7, "assistant", call(7, "Write", file_path=SYNTHETIC_MARKER)), msg(8, "user", result(7, is_error=True)),
             msg(9, "assistant", call(9, command="npm test"), isSidechain=True), msg(10, "user", result(9, exitCode=1), isSidechain=True))
         self.assertEqual(look(), local("unittest", 4, edits=1))
         add(path, msg(11, "assistant", call(11, command="npm test", run_in_background=True)), msg(12, "user", result(11, exitCode=0)))
@@ -86,14 +86,14 @@ class TestClearance(unittest.TestCase):
             app.read(s)
             j = s.job("agent", at(-1))
             r.crew(j, s.activity, [])
-            self.assertNotIn(secret, json.dumps(r.Work().add([j])))
+            self.assertNotIn(SYNTHETIC_MARKER, json.dumps(r.Work().add([j])))
             return j.get("local")
         event(0, "task_started")
-        call(1, "node --test " + secret)
-        event(2, "function_call_output", call_id="1", output="Wall time: 1s\nProcess exited with code 0\nOutput:\n" + secret)
-        event(3, "patch_apply_end", call_id="edit", success=True, changes={secret: {}})
-        event(4, "item_completed", item={"id": "edit", "type": "FileChange", "changes": {secret: {}}, "status": "completed"})
-        event(5, "function_call", name="read_file", call_id="read", arguments=secret)
+        call(1, "node --test " + SYNTHETIC_MARKER)
+        event(2, "function_call_output", call_id="1", output="Wall time: 1s\nProcess exited with code 0\nOutput:\n" + SYNTHETIC_MARKER)
+        event(3, "patch_apply_end", call_id="edit", success=True, changes={SYNTHETIC_MARKER: {}})
+        event(4, "item_completed", item={"id": "edit", "type": "FileChange", "changes": {SYNTHETIC_MARKER: {}}, "status": "completed"})
+        event(5, "function_call", name="read_file", call_id="read", arguments=SYNTHETIC_MARKER)
         self.assertEqual(look(), local("node --test", 2, edits=1))
         call(6, "npm test")
         event(7, "function_call_output", call_id="6", output="Output:\nExit code: 0")
@@ -104,7 +104,7 @@ class TestClearance(unittest.TestCase):
         event(11, "function_call_output", call_id="poll", output="Exit code: 0")
         self.assertEqual(look()["result"], "unknown")
         call(12, "cargo test")
-        event(13, "function_call_output", call_id="12", output={"metadata": {"exit_code": 1}, "output": secret})
+        event(13, "function_call_output", call_id="12", output={"metadata": {"exit_code": 1}, "output": SYNTHETIC_MARKER})
         self.assertEqual(look(), local("cargo test", 13, "failed"))
         event(14, "exec_command_end", command=["npm", "test"], call_id="test", exit_code=0)
         event(15, "task_complete")
@@ -186,7 +186,7 @@ class TestClearance(unittest.TestCase):
                     "printf 'npx vitest run'", "git log --grep='npm test'", "gh pr view 2", "ls tests/"]:
             a.t3(at(2), "command_execution", dict(input=cmd, exitCode=1))
             self.assertEqual(a.local, before, cmd)
-        a.begin(at(3), "other", "Read", {"file_path": secret})
+        a.begin(at(3), "other", "Read", {"file_path": SYNTHETIC_MARKER})
         a.finish(at(4), "other", "ok")
         self.assertEqual(a.local, before)
 
@@ -212,11 +212,11 @@ class TestClearance(unittest.TestCase):
         path = d / ".claude/projects/example/session.jsonl"
         add(path, {"timestamp": at(0), "type": "user", "message": {"content": "Job"}},
             {"timestamp": at(1), "type": "assistant", "message": {"id": "m", "content": [
-                {"type": "tool_use", "id": "i", "name": "Bash", "input": {"command": "yarn test " + secret}}]}},
+                {"type": "tool_use", "id": "i", "name": "Bash", "input": {"command": "yarn test " + SYNTHETIC_MARKER}}]}},
             {"timestamp": at(2), "type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "i", "exitCode": 1, "content": secret}]}})
+                {"type": "tool_result", "tool_use_id": "i", "exitCode": 1, "content": SYNTHETIC_MARKER}]}})
         raw = subprocess.check_output([sys.executable, "-I", single, "--once"], env={"HOME": str(d), "PATH": str(d)}, cwd=d)
-        self.assertNotIn(secret, raw.decode())
+        self.assertNotIn(SYNTHETIC_MARKER, raw.decode())
         self.assertEqual(json.loads(raw)["jobs"][0]["local"], local("yarn test", 2, "failed"))
 
 

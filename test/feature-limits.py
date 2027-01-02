@@ -1,5 +1,8 @@
 """Cached quota-bar collector: synthetic inputs in private temp directories only.
 
+CANARY_* values are harmless synthetic markers used only to exercise privacy
+filtering; they are not credentials or private data.
+
 Never runs the real `t3` CLI: a fake `t3` on PATH prints canned JSON (or fails,
 hangs, or floods stdout) so timeouts, bad data and privacy are exercised.
 """
@@ -23,16 +26,18 @@ spec = importlib.util.spec_from_file_location("usage_limits", SCRIPT)
 ul = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ul)
 
-SECRET_ID = "acct-9f8e7d6c5b4a39281706"
-SECRET_ID_2 = "acct-2c1b0a99887766554433"
-SECRET_EMAIL = "owner.name@example.invalid"
-SECRET_NAME = "Private Display Name"
-SECRET_PLAN = "secret-plan-tier"
-SECRET_NOTICE = "PRIVATE NOTICE TEXT"
-SECRET_ERROR = "PRIVATE ERROR TEXT"
-SECRET_PATH = "/home/private/user/.config/t3"
-SECRETS = (SECRET_ID, SECRET_ID_2, SECRET_EMAIL, SECRET_NAME, SECRET_PLAN,
-           SECRET_NOTICE, SECRET_ERROR, SECRET_PATH, "secret-label", "quota-source-secret")
+CANARY_ACCOUNT_ID = "synthetic-canary-account-1"
+CANARY_ACCOUNT_ID_2 = "synthetic-canary-account-2"
+CANARY_EMAIL = "synthetic-canary-owner@example.invalid"
+CANARY_DISPLAY_NAME = "Synthetic Privacy Canary Name"
+CANARY_PLAN = "synthetic-canary-plan-tier"
+CANARY_NOTICE = "SYNTHETIC CANARY NOTICE"
+CANARY_ERROR = "SYNTHETIC CANARY ERROR"
+CANARY_PATH = "/home/synthetic-canary/user/.config/t3"
+CANARY_LABEL = "synthetic-canary-label"
+CANARY_QUOTA_SOURCE = "synthetic-canary-quota-source"
+CANARY_MARKERS = (CANARY_ACCOUNT_ID, CANARY_ACCOUNT_ID_2, CANARY_EMAIL, CANARY_DISPLAY_NAME,
+                  CANARY_PLAN, CANARY_NOTICE, CANARY_ERROR, CANARY_PATH, CANARY_LABEL, CANARY_QUOTA_SOURCE)
 
 CHECKED = "2027-01-01T21:01:50.070Z"
 CHECKED_MS = 1798837310070
@@ -75,13 +80,13 @@ elif mode == "flood":
 
 def window(pool, used, resets=RESETS, mins=10080, kind="monthly"):
     remaining = 100 - used if isinstance(used, (int, float)) and not isinstance(used, bool) else None
-    return {"id": pool, "kind": kind, "label": SECRET_NAME, "usedPercent": used,
+    return {"id": pool, "kind": kind, "label": CANARY_DISPLAY_NAME, "usedPercent": used,
             "resetsAt": resets, "windowDurationMins": mins, "remainingPercent": remaining}
 
 
-def account(driver="cursor", acct_id=SECRET_ID, checked=CHECKED, windows=None):
-    return {"id": acct_id, "driver": driver, "displayName": SECRET_NAME, "email": SECRET_EMAIL,
-            "plan": SECRET_PLAN, "sourceLabel": "secret-label",
+def account(driver="cursor", acct_id=CANARY_ACCOUNT_ID, checked=CHECKED, windows=None):
+    return {"id": acct_id, "driver": driver, "displayName": CANARY_DISPLAY_NAME, "email": CANARY_EMAIL,
+            "plan": CANARY_PLAN, "sourceLabel": CANARY_LABEL,
             "limits": {"checkedAt": checked, "windows": windows if windows is not None else [
                 window("apiPercentUsed", 66.86999999999999, mins=44640),
                 window("autoPercentUsed", 5.035833333333333, mins=44640),
@@ -91,8 +96,8 @@ def account(driver="cursor", acct_id=SECRET_ID, checked=CHECKED, windows=None):
 
 def payload(accounts, read_at=READ_AT):
     return {"readAt": read_at, "cached": True, "accounts": accounts,
-            "quotaSources": [{"id": "quota-source-secret", "driver": "cursor"}],
-            "notices": [SECRET_NOTICE], "error": SECRET_ERROR}
+            "quotaSources": [{"id": CANARY_QUOTA_SOURCE, "driver": "cursor"}],
+            "notices": [CANARY_NOTICE], "error": CANARY_ERROR}
 
 
 def full_payload():
@@ -102,7 +107,7 @@ def full_payload():
             window("weekly", 45, resets="2027-01-04T00:00:00.000Z", mins=10080, kind="weekly"),
         ]),
         account(),
-        account(acct_id=SECRET_ID_2, checked=CHECKED_3, windows=[
+        account(acct_id=CANARY_ACCOUNT_ID_2, checked=CHECKED_3, windows=[
             window("autoPercentUsed", 2.5056413033667297, mins=10080),
             window("totalPercentUsed", 2.5056413033667297, mins=10080),
         ]),
@@ -128,7 +133,7 @@ class Base(unittest.TestCase):
         exe = bin_dir / "t3"
         if body is None:
             body = json.dumps(full_payload())
-        exe.write_text(FAKE_T3.format(python=sys.executable, mode=mode, body=body, err=err or SECRET_ERROR))
+        exe.write_text(FAKE_T3.format(python=sys.executable, mode=mode, body=body, err=err or CANARY_ERROR))
         exe.chmod(0o755)
         return str(bin_dir)
 
@@ -280,19 +285,19 @@ class TestStore(Base):
             self.assertEqual(len(source), 20)
             self.assertRegex(source, r"^[0-9a-f]{20}$")
         expected_cursor = hashlib.sha256(
-            b"ctc.usage-limits.v1\x00cursor\x00" + SECRET_ID.encode()).hexdigest()[:20]
+            b"ctc.usage-limits.v1\x00cursor\x00" + CANARY_ACCOUNT_ID.encode()).hexdigest()[:20]
         self.assertIn(expected_cursor, sources)
-        self.assertEqual(ul.pseudonym(SECRET_ID, "cursor"), expected_cursor)
-        self.assertNotEqual(ul.pseudonym(SECRET_ID, "cursor"), ul.pseudonym(SECRET_ID, "muse"))
-        self.assertNotEqual(ul.pseudonym(SECRET_ID, "cursor"), ul.pseudonym(SECRET_ID_2, "cursor"))
-        self.assertNotEqual(ul.pseudonym(SECRET_ID, "cursor"), hashlib.sha256(SECRET_ID.encode()).hexdigest()[:20])
+        self.assertEqual(ul.pseudonym(CANARY_ACCOUNT_ID, "cursor"), expected_cursor)
+        self.assertNotEqual(ul.pseudonym(CANARY_ACCOUNT_ID, "cursor"), ul.pseudonym(CANARY_ACCOUNT_ID, "muse"))
+        self.assertNotEqual(ul.pseudonym(CANARY_ACCOUNT_ID, "cursor"), ul.pseudonym(CANARY_ACCOUNT_ID_2, "cursor"))
+        self.assertNotEqual(ul.pseudonym(CANARY_ACCOUNT_ID, "cursor"), hashlib.sha256(CANARY_ACCOUNT_ID.encode()).hexdigest()[:20])
         # Same id under another driver gets its own pseudonym, and the same
         # (source, pool, checkedAt) still keeps pools apart.
         same_id = payload([account("cursor", acct_id="shared-id"), account("muse", acct_id="shared-id", windows=[window("weekly", 10)])])
         rows = ul.observations_from_payload(same_id, now_ms=1)
         self.assertEqual(len({r[0] for r in rows}), 2)
         self.assertEqual(ul.pseudonym("", "cursor"), None)
-        self.assertEqual(ul.pseudonym(SECRET_ID, ""), None)
+        self.assertEqual(ul.pseudonym(CANARY_ACCOUNT_ID, ""), None)
         self.assertEqual(ul.pseudonym(None, "cursor"), None)
 
     def test_privacy_marker_nothing_personal_stored_or_printed(self):
@@ -308,9 +313,9 @@ class TestStore(Base):
         conn.close()
         self.assertEqual(len(dump), 7)
         blob = json.dumps(dump) + "\n".join(marker_values) + json.dumps(rows)
-        for secret in SECRETS:
-            self.assertNotIn(secret, blob)
-            self.assertNotIn(secret.encode(), self.db.read_bytes())
+        for marker in CANARY_MARKERS:
+            self.assertNotIn(marker, blob)
+            self.assertNotIn(marker.encode(), self.db.read_bytes())
         # The schema itself has no account-descriptive columns; only the
         # sanitized observation columns plus the fixed driver/pool vocabulary.
         create = sqlite3.connect(str(self.db)).execute(
@@ -325,23 +330,23 @@ class TestStore(Base):
             {"accounts": None}, {"accounts": "x"}, {"accounts": [None, 3, "x"]},
             payload([]),
             payload([{"driver": "muse"}]),  # missing id
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": None}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"windows": [window("weekly", 5)]}}]),  # no checkedAt
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": "not-a-date", "windows": [window("weekly", 5)]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": "2027-01-01T25:00:00Z", "windows": [window("weekly", 5)]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": "2027-02-30T00:00:00Z", "windows": [window("weekly", 5)]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": 1798837310070, "windows": [window("weekly", 5)]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED}}]),  # no windows
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": "x"}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [None, 1]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [window("primary", 5)]}}]),
-            payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [window("gemini-weekly", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": None}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"windows": [window("weekly", 5)]}}]),  # no checkedAt
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": "not-a-date", "windows": [window("weekly", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": "2027-01-01T25:00:00Z", "windows": [window("weekly", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": "2027-02-30T00:00:00Z", "windows": [window("weekly", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": 1798837310070, "windows": [window("weekly", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED}}]),  # no windows
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": "x"}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [None, 1]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [window("primary", 5)]}}]),
+            payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [window("gemini-weekly", 5)]}}]),
         ]
         for data in cases:
             rows = ul.observations_from_payload(data, now_ms=1)
             self.assertEqual(rows, [], data)
         # An unusual kind never blocks a known pool; only pool id matters.
-        rows = ul.observations_from_payload(payload([{"id": SECRET_ID, "driver": "muse", "limits": {
+        rows = ul.observations_from_payload(payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {
             "checkedAt": CHECKED, "windows": [window("weekly", 5, kind="hourly")]}}]), now_ms=1)
         self.assertEqual(len(rows), 1)
 
@@ -364,7 +369,7 @@ class TestStore(Base):
             (window("pinned", 5), False), (window("5h", 5), False), (window("monthly", 5), False),
         ]
         for bad, duration_ok in bad_windows:
-            data = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+            data = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
                 bad, good]}}])
             rows = ul.observations_from_payload(data, now_ms=1)
             expected = [("weekly", 5.0), ("session", 10.0)] if duration_ok else [("session", 10.0)]
@@ -376,18 +381,18 @@ class TestStore(Base):
                 self.assertEqual(rows[0][6], 300)
         # A non-object window is skipped, a JSON number resetsAt is rejected.
         for bad_window in (None, 1, "weekly", []):
-            data = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+            data = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
                 bad_window, good]}}])
             self.assertEqual([(r[2], r[3]) for r in ul.observations_from_payload(data, now_ms=1)], [("session", 10.0)])
-        num_reset = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+        num_reset = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
             window("weekly", 5, resets=1799435111490), good]}}])
         self.assertEqual([(r[2], r[3]) for r in ul.observations_from_payload(num_reset, now_ms=1)], [("session", 10.0)])
         # Integral float minutes are still whole minutes.
-        whole = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+        whole = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
             window("weekly", 5, mins=10080.0)]}}])
         self.assertEqual(ul.observations_from_payload(whole, now_ms=1)[0][6], 10080)
         # Window without resetsAt: kept with NULL resets (no invented reset time).
-        data = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+        data = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
             {"id": "weekly", "usedPercent": 12.5, "windowDurationMins": 10080}]}}])
         rows = ul.observations_from_payload(data, now_ms=1)
         self.assertEqual(rows[0][5], None)
@@ -411,17 +416,17 @@ class TestStore(Base):
         for bad, survives, stored_mins in bad_windows:
             driver = "muse" if bad["id"] == "weekly" else "cursor"
             keep = good if driver == "muse" else window("totalPercentUsed", 10, mins=300)
-            data = payload([{"id": SECRET_ID, "driver": driver, "limits": {"checkedAt": CHECKED, "windows": [bad, keep]}}])
+            data = payload([{"id": CANARY_ACCOUNT_ID, "driver": driver, "limits": {"checkedAt": CHECKED, "windows": [bad, keep]}}])
             rows = ul.observations_from_payload(data, now_ms=1)
             expected = ([(bad["id"], 5.0, stored_mins)] if survives else []) + [(keep["id"], 10.0, 300)]
             self.assertEqual([(r[2], r[3], r[6]) for r in rows], expected, bad)
         # Huge windowDurationMins is only metadata: the bar survives with NULL duration.
-        data = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+        data = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
             window("weekly", 5, mins=huge), good]}}])
         rows = ul.observations_from_payload(data, now_ms=1)
         self.assertEqual([(r[2], r[3], r[6]) for r in rows], [("weekly", 5.0, None), ("session", 10.0, 300)])
         # A 400-digit integer decoded from JSON text (not just a Python object) is handled.
-        text = json.dumps(payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
+        text = json.dumps(payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED, "windows": [
             {"id": "weekly", "usedPercent": 5, "windowDurationMins": 1, "resetsAt": RESETS},
             good]}}]))
         text = text.replace('"windowDurationMins": 1', '"windowDurationMins": ' + "9" * 400)
@@ -453,10 +458,10 @@ class TestStore(Base):
         self.assertEqual(conn.execute("SELECT x FROM t").fetchone()[0], ms)
         conn.close()
         # A checkedAt at the edge is accepted; an overflowing one drops only that account.
-        bad = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": "9999-12-31T23:59:59.999-14:00",
+        bad = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": "9999-12-31T23:59:59.999-14:00",
                        "windows": [window("weekly", 5)]}}])
         self.assertEqual(ul.observations_from_payload(bad, now_ms=1), [])
-        good = payload([{"id": SECRET_ID, "driver": "muse", "limits": {"checkedAt": CHECKED,
+        good = payload([{"id": CANARY_ACCOUNT_ID, "driver": "muse", "limits": {"checkedAt": CHECKED,
                        "windows": [window("weekly", 5)]}}])
         self.assertEqual(len(ul.observations_from_payload(good, now_ms=1)), 1)
 
@@ -513,16 +518,16 @@ class TestCli(Base):
         self.assertEqual(self.rows(), first)
         # No output may contain anything outside fixed counters.
         for text in (proc.stdout, proc2.stdout):
-            for secret in SECRETS:
-                self.assertNotIn(secret, text)
+            for marker in CANARY_MARKERS:
+                self.assertNotIn(marker, text)
             self.assertRegex(text, r"^limits: added=\d+ duplicate=\d+\n$")
 
     def test_cli_stderr_never_reaches_output(self):
-        proc, _ = self.run_cli("stderr-json", err=SECRET_ERROR + " " + SECRET_EMAIL)
+        proc, _ = self.run_cli("stderr-json", err=CANARY_ERROR + " " + CANARY_EMAIL)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "limits: added=7 duplicate=0")
         self.assertEqual(proc.stderr, "")
-        self.assertNotIn(SECRET_ERROR.encode(), self.db.read_bytes())
+        self.assertNotIn(CANARY_ERROR.encode(), self.db.read_bytes())
 
     def test_cli_missing_provider_is_safe(self):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "MEISTERMOTO_USAGE_DIR": str(self.dir)}
@@ -565,15 +570,15 @@ class TestCli(Base):
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stderr, "")
         self.assertEqual(proc.stdout.strip(), "limits: added=0 duplicate=0 rejected=1")
-        for secret in SECRETS:
-            self.assertNotIn(secret, proc.stdout + proc.stderr)
+        for marker in CANARY_MARKERS:
+            self.assertNotIn(marker, proc.stdout + proc.stderr)
 
     def test_cli_notices_and_out_of_scope_dropped(self):
         proc, _ = self.run_cli("ok")
         self.assertEqual(proc.returncode, 0)
         dump = json.dumps(self.rows())
-        for secret in SECRETS:
-            self.assertNotIn(secret, dump)
+        for marker in CANARY_MARKERS:
+            self.assertNotIn(marker, dump)
         self.assertNotIn("codex", dump)
         self.assertNotIn("claudeAgent", dump)
         self.assertNotIn("antigravity", dump)
@@ -712,8 +717,8 @@ class TestCli(Base):
 
     def test_cli_two_accounts_same_driver_different_ids(self):
         data = payload([
-            account(acct_id=SECRET_ID, windows=[window("apiPercentUsed", 10, mins=44640)]),
-            account(acct_id=SECRET_ID_2, windows=[window("apiPercentUsed", 10, mins=44640)]),
+            account(acct_id=CANARY_ACCOUNT_ID, windows=[window("apiPercentUsed", 10, mins=44640)]),
+            account(acct_id=CANARY_ACCOUNT_ID_2, windows=[window("apiPercentUsed", 10, mins=44640)]),
         ])
         proc, _ = self.run_cli("ok", body=json.dumps(data))
         self.assertEqual(proc.returncode, 0)
