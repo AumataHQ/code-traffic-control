@@ -1,6 +1,6 @@
 {
   "name": "code-traffic-control",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "A live tower for your coding agents: every agent is a plane.",
   "license": "MIT",
