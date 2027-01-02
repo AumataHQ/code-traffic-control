@@ -32,8 +32,13 @@ Never include secrets, local databases, real session history, or unrelated refac
 
 Use the [ownership guidance](CONTRIBUTING.md#find-the-right-reviewer) to find a reviewer who did not write the change. Include storage and CI or release permission changes in the sensitive scope. A maintainer coordinates coverage when several areas are affected.
 
-1. Identify the full head commit SHA and affected paths. The reviewer inspects that revision, including the relevant trust boundaries and failure cases, and independently checks the behavior with synthetic inputs.
-2. The reviewer posts a GitHub review or a signed-in pull request comment under their own account. Include the full SHA, scope, checks and results, limitations, findings and conclusion. Use only public-safe evidence.
-3. Link directly to that review or comment from the pull request template. Before merging, check that its author and SHA match the recorded reviewer and current head. After a new commit, have the reviewer check the delta and record the new SHA and result. Link the resolution of each finding and rerun affected checks.
+Review the exact head commit, including affected paths, trust boundaries and failure cases. Check behavior independently with synthetic inputs. The detailed report must identify the reviewer, full head SHA, scope, checks and results, limitations, findings and verdict. Keep all evidence public-safe. Self-review is excluded from both routes.
+
+Choose one route and record it in the pull request body.
+
+- **Direct review.** The independent reviewer posts the detailed report in a GitHub review or signed-in comment under their own account. Link directly to that review or comment.
+- **Maintainer relay.** Supply both a permalink to an independent GitHub review tied to the exact head SHA and a detailed report from an independent reviewing agent for that same SHA. A maintainer posts the report in the pull request body, naming the agent as its author and identifying who relayed it. Credit the GitHub reviewer only for their own review. Neither the permalink nor the relayed report suffices alone.
+
+Before merging, verify the linked reviewer's identity and revision against the recorded evidence and current head. After a new commit, have the reviewers check the changes and refresh all evidence for the new SHA. Link the resolution of each finding and rerun affected checks.
 
 An author's summary or a passing CI run alone cannot establish independent review. If review is pending, say so. For changes outside the sensitive scope, record why review is optional.

@@ -28,12 +28,17 @@ Notes:
 
 ### Independent review evidence
 
-- Reviewer GitHub handle and scope (independent of the author)
-- Full reviewed head commit SHA
-- Checks, results, limitations and outstanding or resolved findings
-- Permalink to the reviewer's GitHub review or comment for that SHA
+Choose one route. No self-review. Keep evidence public-safe and refresh it after each new commit.
 
-Update evidence after new commits. Keep it free of private information.
+- Direct review — give the independent reviewer's GitHub handle and a permalink to their detailed review or signed-in comment for the full head SHA.
+- Maintainer relay — give both the independent GitHub reviewer's handle and review permalink for the exact head SHA, and the independent agent's detailed report below for that same SHA. Name the agent as report author and the maintainer as relayer. Keep the GitHub review separate from the agent's report.
+
+For direct review, link to the following details. For a relay, include them here.
+
+- Report author and, if applicable, relaying maintainer
+- Full reviewed head SHA and scope
+- Checks, results and limitations
+- Findings, resolution links and verdict
 
 ## Screenshots or examples
 
