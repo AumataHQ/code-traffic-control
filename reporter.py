@@ -33,10 +33,55 @@ def clip(s, n):
 
 # ---- questions, and passing on their answers
 short = lambda s: hashlib.sha256(str(s).encode()).hexdigest()[:20]
-# Established keys that persisted records already hold: luggage notes, checkout identities,
-# cleanup reservations and quota tanks (as in usage.tank). Their form must not change, or the
-# records they key would be orphaned. Question and transient IDs use the tagged sha256 form.
+# Established keys that persisted records already hold: luggage notes, checkout identities and
+# cleanup reservations. Their form must not change, or the records they key would be orphaned.
+# Question and transient IDs use the tagged sha256 form.
 stable = lambda s: hashlib.sha1(str(s).encode(), usedforsecurity=False).hexdigest()[:20]
+
+_TANK_HEX = re.compile(r"[0-9a-f]{20}")
+_tank_alias_state = [None, None]
+
+
+def unique_aliases(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate tank alias")
+    return dict(pairs)
+
+
+def tank_aliases():
+    """Optional private local map of new account tank IDs to established ones.
+
+    The file is never sent anywhere and holds only hashed IDs, never raw account data.
+    A missing file means no mapping. Anything malformed is rejected with ValueError.
+    """
+    path = os.path.expanduser(os.environ.get("MEISTERMOTO_TANK_ALIASES") or "~/.local/share/meistermoto-usage/tank-aliases.json")
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise ValueError("invalid tank aliases") from e
+    key = (path, info.st_ino, info.st_mtime_ns, info.st_size)
+    if _tank_alias_state[0] == key:
+        return _tank_alias_state[1]
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(), object_pairs_hook=unique_aliases)
+    except (OSError, ValueError) as e:
+        raise ValueError("invalid tank aliases") from e
+    if (not isinstance(data, dict)
+            or any(not isinstance(k, str) or not isinstance(v, str)
+                   or not _TANK_HEX.fullmatch(k) or not _TANK_HEX.fullmatch(v) for k, v in data.items())
+            or len(set(data.values())) != len(data) or set(data).intersection(data.values())):
+        raise ValueError("invalid tank aliases")
+    _tank_alias_state[0], _tank_alias_state[1] = key, data
+    return data
+
+
+def mapped_tank_id(app, account):
+    # Deliberately identical to usage.tank: sha256 of "app:account", then any local alias.
+    new = hashlib.sha256((app + ":" + account).encode()).hexdigest()[:20]
+    return tank_aliases().get(new, new)
 
 
 # The one explicit ID-format transition: current question IDs carry this tag, pre-upgrade
@@ -1808,7 +1853,7 @@ class Fuel:
             out.append({"id": l["kind"] + (":" + only if only else ""), "name": only, "part": bool(only), "mins": 300 if l.get("group") == "session" else 10080, "left": 100 - l.get("percent_precise", l["percent"]), "resets": l.get("resets_at")})
         if not out:
             out = [{"id": i, "name": None, "part": False, "mins": m, "left": 100 - x[k]["utilization"], "resets": x[k].get("resets_at")} for k, i, m in (("five_hour", "session", 300), ("seven_day", "weekly_all", 10080)) if x.get(k)]
-        if out: return {"app": "claude", "id": stable("claude:" + u["accountUuid"]), "name": name, "read": iso(u["fetchedAtMs"] / 1000), "limits": out}
+        if out: return {"app": "claude", "id": mapped_tank_id("claude", u["accountUuid"]), "name": name, "read": iso(u["fetchedAtMs"] / 1000), "limits": out}
 
     @staticmethod
     def codex(home, name):
@@ -1836,7 +1881,7 @@ class Fuel:
                 if r.get(w): out.append({"id": f"{k}:{w}", "name": None if k == "codex" else r.get("limit_name") or k, "part": k != "codex", "mins": r[w]["window_minutes"], "left": 100 - r[w]["used_percent"], "resets": iso(r[w]["resets_at"]) if r[w].get("resets_at") else None, "read": at})
         if not out: return
         at, r = max(new.values(), key=lambda v: v[0]); c = r.get("credits") or {}
-        return {"app": "codex", "id": stable("codex:" + who), "name": name, "read": at, "limits": out, "credits": float(c["balance"]) if c.get("has_credits") and c.get("balance") else None}
+        return {"app": "codex", "id": mapped_tank_id("codex", who), "name": name, "read": at, "limits": out, "credits": float(c["balance"]) if c.get("has_credits") and c.get("balance") else None}
 
     def ask(self):
         try:

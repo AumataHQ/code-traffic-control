@@ -4,6 +4,7 @@ SYNTHETIC_MARKER is a harmless canary value used only to exercise privacy filter
 it is not a credential or private data."""
 import contextlib
 import datetime
+import hashlib
 import http.server
 import io
 import json
@@ -156,7 +157,8 @@ class Collector(unittest.TestCase):
         self.auth = self.home / ".codex" / "auth.json"
         self.t3 = self.home / ".t3"
         self.env = dict(HOME=tmp.name, T3CODE_HOME=str(self.t3), CODEX_HOME="", CLAUDE_CONFIG_DIR="",
-                        MEISTERMOTO_USAGE_DIR=str(self.state), TMPDIR=tmp.name, NO_PROXY="127.0.0.1")
+                        MEISTERMOTO_USAGE_DIR=str(self.state), MEISTERMOTO_TANK_ALIASES=str(self.home / "no-tank-aliases.json"),
+                        TMPDIR=tmp.name, NO_PROXY="127.0.0.1")
         self.enter(patch.dict(os.environ, self.env))
         self.enter(patch.object(usage, "T3", str(self.t3)))
         self.enter(patch.object(usage, "reported", set()))
@@ -724,6 +726,47 @@ scanner.scan()
             self.assertEqual(summary["uncertain"], 2)
             self.assertTrue(all(type(value) is int for value in summary.values()))
         self.assertEqual(self.pending(""), [])
+
+    def test_tank_ids_are_sha256_without_alias_mapping(self):
+        for app in ("claude", "codex"):
+            new = hashlib.sha256((app + ":" + ACCOUNT).encode()).hexdigest()[:20]
+            self.assertEqual(usage.tank(app, ACCOUNT), new)
+            self.assertEqual(reporter.mapped_tank_id(app, ACCOUNT), new)
+            self.assertNotEqual(usage.tank(app, ACCOUNT),
+                                hashlib.sha1((app + ":" + ACCOUNT).encode(), usedforsecurity=False).hexdigest()[:20])
+            self.assertNotIn(ACCOUNT, usage.tank(app, ACCOUNT))
+        self.assertRegex(usage.tank("claude", ACCOUNT), "^[0-9a-f]{20}$")
+
+    def test_tank_alias_mapping_preserves_established_ids(self):
+        established = {"claude": "a" * 20, "codex": "b" * 20}
+        aliases = {hashlib.sha256((app + ":" + ACCOUNT).encode()).hexdigest()[:20]: established[app]
+                   for app in established}
+        path = self.home / "tank-aliases.json"
+        path.write_text(json.dumps(aliases))
+        self.assertNotIn(ACCOUNT.encode(), path.read_bytes())
+        with patch.dict(os.environ, dict(MEISTERMOTO_TANK_ALIASES=str(path))):
+            for app in established:
+                self.assertEqual(usage.tank(app, ACCOUNT), established[app])
+                self.assertEqual(reporter.mapped_tank_id(app, ACCOUNT), established[app])
+            write(self.home / ".claude.json", dict(cachedUsageUtilization=dict(
+                accountUuid=ACCOUNT, fetchedAtMs=BASE,
+                utilization=dict(limits=[dict(kind="session", percent=25)]))))
+            self.assertEqual(reporter.Fuel.claude(self.home, None)["id"], established["claude"])
+
+    def test_tank_alias_mapping_rejects_invalid_and_non_injective(self):
+        new = hashlib.sha256(("claude:" + ACCOUNT).encode()).hexdigest()[:20]
+        other = hashlib.sha256(("codex:" + ACCOUNT).encode()).hexdigest()[:20]
+        cases = ["not json", json.dumps(["x"]), json.dumps({new: "A" * 20}),
+                 json.dumps({new.upper(): "a" * 20}), json.dumps({new: "abc"}),
+                 json.dumps({new: "a" * 20, other: "a" * 20}), json.dumps({new: {"x": 1}})]
+        for i, text in enumerate(cases):
+            path = self.home / ("bad-aliases-%d.json" % i)
+            path.write_text(text)
+            with patch.dict(os.environ, dict(MEISTERMOTO_TANK_ALIASES=str(path))):
+                with self.assertRaises(ValueError, msg=text):
+                    usage.tank("claude", ACCOUNT)
+                with self.assertRaises(ValueError, msg=text):
+                    reporter.mapped_tank_id("claude", ACCOUNT)
 
     def test_claude_stream_resume_fork_subagent_and_reinstall(self):
         append(self.cc, assistant(output=1), assistant(output=6), assistant(output=2))

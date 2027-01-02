@@ -1,5 +1,5 @@
 """Exercise the reporter against private synthetic records, including a single-file install."""
-import hashlib, importlib.util, json, runpy, shutil, socket, sqlite3, subprocess, sys, time, unittest
+import hashlib, importlib.util, json, os, runpy, shutil, socket, sqlite3, subprocess, sys, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -286,31 +286,75 @@ class TestShortIds(unittest.TestCase):
         self.assertEqual(sent, [("job-1", r.tag("call-1")), "sent"])
         self.assertEqual(json.loads(store.read_text())["envelope-1"]["ask"], r.tag("call-1"))
 
-    def test_quota_ids_match_usage_tank_exactly(self):
+    def quota_usage(self):
         spec = importlib.util.spec_from_file_location("usage_for_test", Path(r.__file__).resolve().parent / "usage.py")
         usage = importlib.util.module_from_spec(spec); spec.loader.exec_module(usage)
+        return usage
+
+    def test_quota_ids_match_usage_tank_exactly(self):
+        usage = self.quota_usage()
         old = lambda text: hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:20]
+        new = lambda text: hashlib.sha256(text.encode()).hexdigest()[:20]
         home = root / "quota-home"; home.mkdir()
         (home / ".claude.json").write_text(json.dumps(
             {"cachedUsageUtilization": {"accountUuid": "acct-claude", "fetchedAtMs": 1700000000000,
                                         "utilization": {"limits": [{"kind": "session", "percent": 25}]}}}))
-        claude = r.Fuel.claude(str(home), None)
-        self.assertEqual(claude["id"], usage.tank("claude", "acct-claude"))
-        self.assertEqual(claude["id"], old("claude:acct-claude"))
-        self.assertNotEqual(claude["id"], r.short("claude:acct-claude"))
-        (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "acct-codex"}}))
-        session = home / "sessions" / "a" / "b" / "c" / "x.jsonl"; session.parent.mkdir(parents=True)
-        session.write_text(json.dumps({"timestamp": "2027-01-01T00:00:00Z", "payload": {"type": "token_count",
-            "rate_limits": {"limit_id": "codex", "primary": {"window_minutes": 300, "used_percent": 10, "resets_at": 1700000000}}}}, separators=(",", ":")) + "\n")
-        codex = r.Fuel.codex(str(home), None)
-        self.assertEqual(codex["id"], usage.tank("codex", "acct-codex"))
-        self.assertEqual(codex["id"], old("codex:acct-codex"))
+        with patch.dict(os.environ, {"MEISTERMOTO_TANK_ALIASES": str(root / "no-tank-aliases.json")}):
+            claude = r.Fuel.claude(str(home), None)
+            self.assertEqual(claude["id"], usage.tank("claude", "acct-claude"))
+            self.assertEqual(claude["id"], new("claude:acct-claude"))
+            self.assertNotEqual(claude["id"], old("claude:acct-claude"))
+            self.assertNotIn("acct-claude", json.dumps(claude))
+            (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "acct-codex"}}))
+            session = home / "sessions" / "a" / "b" / "c" / "x.jsonl"; session.parent.mkdir(parents=True)
+            session.write_text(json.dumps({"timestamp": "2027-01-01T00:00:00Z", "payload": {"type": "token_count",
+                "rate_limits": {"limit_id": "codex", "primary": {"window_minutes": 300, "used_percent": 10, "resets_at": 1700000000}}}}, separators=(",", ":")) + "\n")
+            codex = r.Fuel.codex(str(home), None)
+            self.assertEqual(codex["id"], usage.tank("codex", "acct-codex"))
+            self.assertEqual(codex["id"], new("codex:acct-codex"))
+            self.assertNotEqual(codex["id"], old("codex:acct-codex"))
+            self.assertNotIn("acct-codex", json.dumps(codex))
         fake = home / "fake-agy"; fake.write_text("#!/bin/sh\nprintf '%s' '{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini models\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":0.5}]}]}}}'\n")
         fake.chmod(0o755)
         fuel = object.__new__(r.Fuel); fuel.AGY = str(fake)
         fuel.ask()
         self.assertEqual(fuel.agy["id"], old("antigravity:" + socket.gethostname()))
         self.assertEqual(fuel.agy["id"], r.stable("antigravity:" + socket.gethostname()))
+
+    def test_quota_ids_use_synthetic_alias_mapping(self):
+        usage = self.quota_usage()
+        new = lambda text: hashlib.sha256(text.encode()).hexdigest()[:20]
+        established = {"claude": "c" * 20, "codex": "d" * 20}
+        aliases = {new("claude:acct-claude"): established["claude"], new("codex:acct-codex"): established["codex"]}
+        path = root / "tank-aliases.json"; path.write_text(json.dumps(aliases))
+        self.assertNotIn(b"acct-", path.read_bytes())
+        home = root / "quota-alias-home"; home.mkdir()
+        (home / ".claude.json").write_text(json.dumps(
+            {"cachedUsageUtilization": {"accountUuid": "acct-claude", "fetchedAtMs": 1700000000000,
+                                        "utilization": {"limits": [{"kind": "session", "percent": 25}]}}}))
+        (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "acct-codex"}}))
+        session = home / "sessions" / "a" / "b" / "c" / "x.jsonl"; session.parent.mkdir(parents=True)
+        session.write_text(json.dumps({"timestamp": "2027-01-01T00:00:00Z", "payload": {"type": "token_count",
+            "rate_limits": {"limit_id": "codex", "primary": {"window_minutes": 300, "used_percent": 10, "resets_at": 1700000000}}}}, separators=(",", ":")) + "\n")
+        with patch.dict(os.environ, {"MEISTERMOTO_TANK_ALIASES": str(path)}):
+            self.assertEqual(r.Fuel.claude(str(home), None)["id"], established["claude"])
+            self.assertEqual(usage.tank("claude", "acct-claude"), established["claude"])
+            self.assertEqual(r.Fuel.codex(str(home), None)["id"], established["codex"])
+            self.assertEqual(usage.tank("codex", "acct-codex"), established["codex"])
+
+    def test_quota_alias_mapping_rejects_invalid_and_non_injective(self):
+        usage = self.quota_usage()
+        new = lambda text: hashlib.sha256(text.encode()).hexdigest()[:20]
+        cases = ["not json", json.dumps(["x"]), json.dumps({new("claude:acct-claude"): "A" * 20}),
+                 json.dumps({new("claude:acct-claude"): "abc"}),
+                 json.dumps({new("claude:acct-claude"): "a" * 20, new("codex:acct-codex"): "a" * 20})]
+        for i, text in enumerate(cases):
+            path = root / ("bad-tank-aliases-%d.json" % i); path.write_text(text)
+            with patch.dict(os.environ, {"MEISTERMOTO_TANK_ALIASES": str(path)}):
+                with self.assertRaises(ValueError, msg=text):
+                    usage.tank("claude", "acct-claude")
+                with self.assertRaises(ValueError, msg=text):
+                    r.mapped_tank_id("claude", "acct-claude")
 
     def test_persisted_luggage_notes_survive_with_established_key_and_identity(self):
         old = lambda value: hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20]

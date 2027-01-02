@@ -105,10 +105,55 @@ def key(*fields):
     return hashlib.sha256(pack(fields).encode()).hexdigest()[:32]
 
 
+_TANK_HEX = re.compile(r"[0-9a-f]{20}")
+_tank_alias_state = [None, None]
+
+
+def unique_aliases(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate tank alias")
+    return dict(pairs)
+
+
+def tank_aliases():
+    """Optional private local map of new account tank IDs to established ones.
+
+    The file is never sent anywhere and holds only hashed IDs, never raw account data.
+    A missing file means no mapping. Anything malformed is rejected with ValueError.
+    """
+    path = os.path.expanduser(os.environ.get("MEISTERMOTO_TANK_ALIASES") or "~/.local/share/meistermoto-usage/tank-aliases.json")
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise ValueError("invalid tank aliases") from e
+    key = (path, info.st_ino, info.st_mtime_ns, info.st_size)
+    if _tank_alias_state[0] == key:
+        return _tank_alias_state[1]
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(), object_pairs_hook=unique_aliases)
+    except (OSError, ValueError) as e:
+        raise ValueError("invalid tank aliases") from e
+    if (not isinstance(data, dict)
+            or any(not isinstance(k, str) or not isinstance(v, str)
+                   or not _TANK_HEX.fullmatch(k) or not _TANK_HEX.fullmatch(v) for k, v in data.items())
+            or len(set(data.values())) != len(data) or set(data).intersection(data.values())):
+        raise ValueError("invalid tank aliases")
+    _tank_alias_state[0], _tank_alias_state[1] = key, data
+    return data
+
+
+def mapped_tank_id(app, account):
+    # Deliberately identical to reporter.Fuel: sha256 of "app:account", then any local alias.
+    new = hashlib.sha256((app + ":" + account).encode()).hexdigest()[:20]
+    return tank_aliases().get(new, new)
+
+
 def tank(app, account):
-    # Deliberately identical to reporter.Fuel's short(app + ":" + account).
     if isinstance(account, str) and account:
-        return hashlib.sha1((app + ":" + account).encode()).hexdigest()[:20]
+        return mapped_tank_id(app, account)
 
 
 def config(path, failed=error):

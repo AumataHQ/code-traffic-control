@@ -25,6 +25,33 @@ The tower copies the usage record, `usage.db`, once a day. **Fuel** mentions thi
 
 After replacing or restoring `usage.db`, restart the tower so it opens the restored file before accepting new usage.
 
+## Account IDs and upgrading
+
+Claude and Codex accounts are identified locally by the first 20 lowercase hex characters of `sha256("<app>:<account>")`, where `<app>` is `claude` or `codex`. The reporter (**Fuel**) and the usage collector use exactly the same ID for the same account, so their records join up. The raw account ID is never stored or sent, and no new field was added to anything either program sends. Antigravity has no account ID from its provider, so its per-machine ID is unchanged.
+
+Older records were keyed by a different established ID. Without help, an upgraded machine would start a new, empty history under the new ID. You can keep the established history by adding a small private file on that machine:
+
+`~/.local/share/meistermoto-usage/tank-aliases.json`
+
+Set `MEISTERMOTO_TANK_ALIASES` to another path if you need to. The file is a flat JSON object that maps each new 20-character lowercase hex ID to the established 20-character lowercase hex ID already in the local record. Made-up example:
+
+```json
+{
+  "0123456789abcdef0123": "fedcba9876543210fedc",
+  "456789abcdef01234567": "ba9876543210fedcba98"
+}
+```
+
+Keep this file private and local. It's never sent to the tower and holds only hashed IDs, never raw account data, names, or credentials.
+
+To upgrade a machine:
+
+1. Note each account's established tank ID from its existing local usage record.
+2. After upgrading, note the new ID the account appears under, and add one entry that maps that new ID to the established ID.
+3. Restart the reporter and the usage collector so both read the file.
+
+Both programs then report the established ID again, so new readings and usage join the existing history instead of starting over. If the file is missing, there's no mapping and the new IDs are used as they are. If the file is malformed, isn't a flat object, has a key or value that isn't exactly 20 lowercase hex characters, or maps two new IDs to the same established ID, both programs reject it with an error instead of guessing. Fix or remove the file and restart them.
+
 ## When some use is missing
 
 The line always says so:
