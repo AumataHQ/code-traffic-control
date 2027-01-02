@@ -728,12 +728,13 @@ scanner.scan()
         self.assertEqual(self.pending(""), [])
 
     def test_tank_ids_are_sha256_without_alias_mapping(self):
+        # Frozen outputs from the previous collector for the synthetic example-account.
+        legacy = {"claude": "096894e96300b4e77b79", "codex": "899fadefd399483ded4d"}
         for app in ("claude", "codex"):
             new = hashlib.sha256((app + ":" + ACCOUNT).encode()).hexdigest()[:20]
             self.assertEqual(usage.tank(app, ACCOUNT), new)
             self.assertEqual(reporter.mapped_tank_id(app, ACCOUNT), new)
-            self.assertNotEqual(usage.tank(app, ACCOUNT),
-                                hashlib.sha1((app + ":" + ACCOUNT).encode(), usedforsecurity=False).hexdigest()[:20])
+            self.assertNotEqual(usage.tank(app, ACCOUNT), legacy[app])
             self.assertNotIn(ACCOUNT, usage.tank(app, ACCOUNT))
         self.assertRegex(usage.tank("claude", ACCOUNT), "^[0-9a-f]{20}$")
 
