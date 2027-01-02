@@ -1,5 +1,5 @@
 """Sets up a tower the way a new person would, in an empty home folder. Tailscale, gh and systemctl are stand-ins; the tower and the reporter are real."""
-import http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import http.client, json, os, select, shutil, signal, socket, subprocess, sys, tempfile, time
 R = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")); D = tempfile.mkdtemp(prefix="mm-"); fails = 0
 HOME, HOME2, BIN = D + "/home", D + "/home2", D + "/bin"
 for d in (HOME, HOME2 + "/.claude/projects", BIN): os.makedirs(d)
@@ -43,6 +43,40 @@ env = {"PATH": BIN + ":" + os.environ["PATH"], "HOME": HOME}; CONFIG = HOME + "/
 setup = lambda *a, **e: subprocess.run(["node", R + "/setup.js", *a], env={**env, **e}, capture_output=True, text=True, timeout=60)
 
 
+def stop_services(home):
+    # The systemctl stub owns these children, so we cannot waitpid them.
+    # Linux pidfds become readable at exit, even before a zombie is reaped.
+    path = home + "/pids"
+    try:
+        with open(path) as f: services = json.load(f)
+    except FileNotFoundError:
+        return
+    pending = {}
+    try:
+        for unit, pid in services.items():
+            try: pending[os.pidfd_open(pid)] = (unit, pid)
+            except ProcessLookupError: pass
+        for sig, timeout in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
+            if not pending: break
+            if sig == signal.SIGKILL:
+                ok("services exit on SIGTERM", False, list(pending.values()))
+            for fd in pending:
+                try: signal.pidfd_send_signal(fd, sig)
+                except ProcessLookupError: pass
+            deadline = time.monotonic() + timeout
+            while pending:
+                exited, _, _ = select.select(list(pending), [], [], max(0, deadline - time.monotonic()))
+                if not exited: break
+                for fd in exited:
+                    os.close(fd)
+                    del pending[fd]
+        if pending:
+            raise TimeoutError(f"Services still running in {home}: {list(pending.values())}")
+        os.unlink(path)
+    finally:
+        for fd in pending: os.close(fd)
+
+
 def ask(who, url, to="127.0.0.1", host="localhost", method="GET"):
     h = http.client.HTTPConnection(to, PORT, source_address=(who, 0), timeout=5); h.request(method, url, headers={"host": host}); r = h.getresponse(); return r.status, r.read().decode()
 
@@ -70,17 +104,17 @@ try:
     shutil.rmtree(HOME2 + "/.claude"); r = subprocess.run(["sh"], input=sh, env=e2, capture_output=True, text=True, timeout=60); ok("one with no agents is told so", r.returncode == 1 and "no T3 Code, Claude Code or Codex" in r.stderr, r.stderr)
 
     # one computer, no Tailscale
-    for p in json.load(open(HOME + "/pids")).values(): os.kill(p, signal.SIGTERM)
-    shutil.rmtree(HOME); os.makedirs(HOME); time.sleep(.5); tool("tailscale", "#!/bin/sh\nexit 1\n")
+    stop_services(HOME)
+    shutil.rmtree(HOME); os.makedirs(HOME); tool("tailscale", "#!/bin/sh\nexit 1\n")
     r = setup("--view", "my-phone"); ok("without Tailscale it says so", r.returncode == 1 and "--local" in r.stderr, r.stderr)
     r = setup("--local", "--org", "acme", "--port", str(PORT)); ok("--local works without it", r.returncode == 0 and "/install" not in r.stdout and json.load(open(CONFIG))["org"] == "acme" and ask("127.0.0.1", "/")[0] == 200, r.stdout + r.stderr + (open(HOME + "/log").read() if os.path.exists(HOME + "/log") else ""))
     try: ask("127.0.0.9", "/", "127.0.0.5"); shut = False
     except OSError: shut = True
     ok("and nothing else can reach it", shut)
 finally:
-    if os.path.exists(HOME + "/pids"):
-        for p in json.load(open(HOME + "/pids")).values():
-            try: os.kill(p, signal.SIGTERM)
-            except OSError: pass
-    time.sleep(.5); shutil.rmtree(D, ignore_errors=True)
+    try:
+        stop_services(HOME)
+    finally:
+        stop_services(HOME2)
+    shutil.rmtree(D)
 sys.exit(bool(fails))
