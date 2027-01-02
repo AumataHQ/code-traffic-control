@@ -37,36 +37,53 @@ You can opt in to starting a cleanup agent for confirmed [Lost luggage](docs/lug
 
 ## What you need
 
-- **Linux with systemd**, for the tower and for every machine it watches. Any browser can open the page.
-- **[Tailscale](https://tailscale.com)**, on the tower, your machines and your phone. The tower has no password: it goes by the Tailscale address. You can skip it if you only want the tower on one computer.
-- **Node 22.13 or newer** on the tower. It has been run on Node 24.
-- **Python 3** on every machine. No packages.
-- **[gh](https://cli.github.com)**, signed in, on the tower. It's used to read pull requests, their checks, and the jobs in GitHub Actions.
-
-It reads files that belong to T3 Code, Claude Code and Codex. They aren't a public format, so an update to one of them can break this. The page then says what it can't read, and shows the rest.
+- **Tower** — Linux with systemd user services, Git, Node.js 22.13 or newer, Python 3.9 or newer and [GitHub CLI](https://cli.github.com). Run `gh auth login` if needed. The tower uses that account to read pull requests and Actions jobs.
+- **Other machines running agents** — Linux with systemd user services, curl and Python 3.9 or newer. Run the reporter as the user who runs T3 Code, Claude Code or Codex. No Python packages are needed.
+- **Optional usage collector** — Linux with systemd or macOS with launchd, curl and Python 3.9 or newer. Install it separately wherever you want to measure Claude Code or Codex usage.
+- **Remote access** — [Tailscale](https://tailscale.com) on the tower and each remote device, including phones. CTC trusts the source address and has no password. Keep the HTTP service on your private network. Any browser can open the page from an allowed viewer.
 
 ## Set it up
 
-On the computer that will run the tower:
+### Start the Linux tower
 
-```
-git clone https://github.com/AumataHQ/code-traffic-control && cd code-traffic-control
-node setup.js
+Run these commands as your normal user. Keep the checkout in place. Both the tower and its own reporter run from it.
+
+```sh
+git clone https://github.com/AumataHQ/code-traffic-control
+cd code-traffic-control
 ```
 
-That lists your devices and changes nothing. Then say which ones may open the page, and which other machines run agents:
+Choose one setup mode. For one computer without Tailscale, run `node setup.js --local` and open http://localhost:4320. For multiple devices, run `node setup.js --help` to list Tailscale names. Substitute yours in this example.
 
-```
+```sh
 node setup.js --view my-phone,my-laptop --machine my-server
 ```
 
-It writes the settings, starts the tower, and prints the address and one line to run on each other machine. Keep the folder where it is, because the tower runs from it.
+Add `--org its-name` to watch an organization instead of your GitHub account. Setup writes `~/.config/meistermoto/config.json`, starts both services and prints the address. Open it and check both services show as active.
 
-By default it watches pull requests in the account `gh` is signed in to. For an organization, add `--org its-name`.
+```sh
+systemctl --user status meistermoto meistermoto-reporter
+journalctl --user -u meistermoto -u meistermoto-reporter -n 30
+```
 
-**One computer, no Tailscale:** `node setup.js --local`, then open http://localhost:4320.
+CTC keeps its original service name, Meistermoto. To keep services running after logout, enable lingering with `loginctl enable-linger`.
 
-Update the tower and reporters together for the latest flight details. The briefing needs no extra service. Browser notifications are off by default and usually unavailable at the tower's plain HTTP address on a phone. [Public status feeds](docs/weather.md#turn-on-provider-reports) are optional and off by default. [Preflight](docs/preflight.md#run-it) runs separately on the tower and needs read access to its private database.
+### Install each additional Linux reporter
+
+Run the line printed by setup on each `--machine` after the agent app has created its records. Use your trusted tower address in place of `TOWER` and adjust the port if needed. The installer downloads and tests the reporter before restarting it.
+
+```sh
+curl -fsS http://TOWER:4320/install | sh
+systemctl --user status meistermoto-reporter
+```
+
+Check that the machine appears on the tower. If it doesn't, check `journalctl --user -u meistermoto-reporter -n 30`. Agent record formats can change between versions.
+
+### Add usage estimates
+
+Neither setup nor `/install` installs the [usage collector](docs/usage.md#install-the-collector). It has its own service and installer, including on the tower.
+
+The briefing needs no extra service. Browser notifications are off by default and usually unavailable at the tower's plain HTTP address on a phone. [Public status feeds](docs/weather.md#turn-on-provider-reports) are optional and off by default. [Preflight](docs/preflight.md#run-it) runs separately on the tower and needs read access to its private database.
 
 ### Who can answer an agent
 
@@ -77,21 +94,38 @@ The same devices can request cleanup if you enable it. Open a **Lost luggage** f
 ### Changing things later
 
 - **Add or remove a device:** edit `~/.config/meistermoto/config.json`, then restart the tower. `tailscale ip NAME` gives you a device's addresses. A new machine then runs the `/install` line: `curl -fsS http://TOWER:4320/install | sh`
-- **Count a Mac's usage too:** add it under `meters` in the same file, in the same shape as `machines`: `"meters": {"my-mac": {"name": "My Mac", "ips": ["100.64.0.7"]}}`. Restart the tower, then run this on the Mac: `curl -fsS http://TOWER:4320/install-usage | sh`. It only sends usage. It gets no planes and can't open the page or answer.
 - **Pick a machine's code:** add `"code": "GH"` to that machine in the same file, then restart the tower. Without one, CTC makes it from the name.
 - **Enable cleanup requests** by adding `"cleanup": true` to the tower's config and restarting the tower. It's off by default. The machine needs an updated reporter and the T3 CLI. Read the [cleanup instructions and limits](docs/luggage.md#send-to-a-cleanup-agent) first.
 - **Show open and missing gates:** see [Terminal](#terminal).
-- **Update:** `git pull`, then restart both services. Run the `/install` line again on the other machines.
-- **Remove it from the tower:** `systemctl --user disable --now meistermoto meistermoto-reporter`, then delete `~/.config/meistermoto`, `~/.local/share/meistermoto` and this folder.
-- **Remove it from another machine:** `systemctl --user disable --now meistermoto-reporter`, then delete `~/.local/share/meistermoto-reporter`.
 
-```
-systemctl --user status meistermoto meistermoto-reporter
+### Update or remove CTC
+
+Before upgrading, check [account IDs](docs/usage.md#account-ids-and-upgrading) and back up your settings and databases. From the tower checkout, run the following commands. Setup refuses to overwrite existing settings.
+
+```sh
+git pull --ff-only
 systemctl --user restart meistermoto meistermoto-reporter
-journalctl --user -u meistermoto -n 50
 ```
 
-CTC was first called Meistermoto. Its services, settings and data folders still use that name.
+Repeat `/install` on each additional Linux machine and [update each collector](docs/usage.md#install-the-collector) separately. Check service status again.
+
+To uninstall, [drain and remove collectors](docs/usage.md#remove-the-collector) while the tower is running. On each additional Linux machine, run these commands.
+
+```sh
+systemctl --user disable --now meistermoto-reporter
+rm ~/.config/systemd/user/meistermoto-reporter.service
+systemctl --user daemon-reload
+```
+
+On the tower, remove both services together.
+
+```sh
+systemctl --user disable --now meistermoto meistermoto-reporter
+rm ~/.config/systemd/user/meistermoto.service ~/.config/systemd/user/meistermoto-reporter.service
+systemctl --user daemon-reload
+```
+
+This keeps your data. Once you no longer need it, remove the checkout, `~/.config/meistermoto` and `~/.local/share/meistermoto` on the tower, and `~/.local/share/meistermoto-reporter` on each reporter host. If you retire just one host, remove its entries from the tower settings and restart `meistermoto`.
 
 ## What leaves a machine
 
@@ -99,7 +133,7 @@ The reporter sends the tower titles, times, open questions with their choices, f
 
 Flight details can include helper counts and relationships, activity types, waits, outcomes, retry counts, and a local test label, time, status and edit count. For recently finished work, the reporter can send worktree names, relative file names, short commit IDs and Git check times. It keeps local checkout and file tracking records beside its answer ledger. These features don't send command lines, test output, diffs or file contents.
 
-It also sends how much is left of each subscription, when it refills, any credits, and the name T3 Code has for the account. The account's ID is scrambled first. To get it, the reporter opens Codex's sign-in file and takes only the ID.
+It also sends how much is left of each subscription, when it refills, any credits, and the name T3 Code has for the account. The reporter hashes Claude and Codex account IDs locally. For Codex it reads the account ID from the sign-in file. Antigravity readings use a machine-specific ID.
 
 The usage collector, where you install it, reads the logs of Claude Code and Codex. For each request it sends the time, the app, the model, effort and speed, the token counts, a scrambled request ID and a scrambled account ID, and whether that account is a guess. For each limit it sends the name, how much is left, when it refills, when that was read and the plan's code. It also says up to what time it has read everything. To learn which account is signed in, it opens the apps' sign-in and settings files, and T3 Code's settings to find those apps. It keeps its place in each log, past sign-ins and unsent usage on that machine, in `~/.local/share/meistermoto-usage`. It never sends prompts, replies, titles, folder names, commands, email addresses, project names, sign-in keys or credit balances.
 
@@ -173,12 +207,12 @@ Keep `tower.db` and `usage.db` in `~/.local/share/meistermoto` private, and the 
 ### Fuel
 
 - A tank is one account. Machines on the same account share it, and the newest reading counts.
-- Codex and Claude Code write down what's left as they work, so a gauge is as fresh as their last use. Accounts added in T3 Code are found through its settings. Antigravity is asked every five minutes with its own command, `agy usage`, on machines where it's signed in there. It doesn't say whose account it is, so two machines on one Antigravity account show as two tanks.
-- Cursor, Grok, Muse and OpenCode have no gauge yet.
-- Low is 25% left, critical is 10%. A tank also gets a warning when, at its pace, it runs dry before it refills and is either under half or less than a day from empty. The pace is what was used in the last 12 hours for a weekly limit, or about 20 minutes for a five-hour one.
+- Codex and Claude Code write down what's left as they work, so a gauge is as fresh as their last use. Accounts added in T3 Code are found through its settings. Antigravity is asked every five minutes with its own command, `agy usage --json`, on machines where it's signed in there. It doesn't say whose account it is, so two machines on one Antigravity account show as two tanks.
+- The reporter does not poll Grok or Muse. An optional tower setting, `MEISTERMOTO_FUEL_DIR`, reads local quota observations from `provider-bars.db` using a private `fuel-sources.json` map. It can show Muse and explicitly mapped Cursor sources labeled Grok Build. These gauges have no tower history.
+- Low is 25% left, critical is 10%. A tank also gets a warning when, at its pace, it runs dry before it refills and is either at most half full or, for limits of a day or longer, less than a day from empty. The pace is what was used in the last 12 hours for a weekly limit, or about 20 minutes for a five-hour one.
 - A limit on one model alone is listed, but doesn't count as the tank being empty.
 - A reading from before the last refill isn't shown as a level.
-- Every change is kept for three weeks in the `fuel` table.
+- Each change reported by a machine is kept for three weeks in the `fuel` table.
 - A plan with enough logged use also shows [what a full week is worth](docs/usage.md). `node usage-summary.js` prints the details as JSON.
 
 ### Terminal
@@ -231,6 +265,7 @@ node test/clash-score.mjs        # how the collision warnings have done
 
 - [Changelog](CHANGELOG.md) — release history and notable changes
 - [Contributing](CONTRIBUTING.md) — how to report issues and contribute changes
+- [Code of conduct](CODE_OF_CONDUCT.md) — community expectations and reporting
 - [Code quality](CODE_QUALITY.md) — verification standards and quality gates
 - [Security](SECURITY.md) — security model and vulnerability reporting
 

@@ -27,3 +27,13 @@ Keep pull requests focused and explain verification evidence. Before merge, revi
 Changes involving network access, authentication or viewer permissions, the content sent off a machine, cleanup actions, token handling, setup/install scripts, or database storage need an independent review by someone other than the author. Reviewers should check the trust boundary as well as the feature behavior. Resolve review findings and rerun the affected checks before merge.
 
 Never include secrets, local databases, real session history, or unrelated refactoring in a change.
+
+## Independent review evidence
+
+Use the [ownership guidance](CONTRIBUTING.md#find-the-right-reviewer) to find a reviewer who did not write the change. Include storage and CI or release permission changes in the sensitive scope. A maintainer coordinates coverage when several areas are affected.
+
+1. Identify the full head commit SHA and affected paths. The reviewer inspects that revision, including the relevant trust boundaries and failure cases, and independently checks the behavior with synthetic inputs.
+2. The reviewer posts a GitHub review or a signed-in pull request comment under their own account. Include the full SHA, scope, checks and results, limitations, findings and conclusion. Use only public-safe evidence.
+3. Link directly to that review or comment from the pull request template. Before merging, check that its author and SHA match the recorded reviewer and current head. After a new commit, have the reviewer check the delta and record the new SHA and result. Link the resolution of each finding and rerun affected checks.
+
+An author's summary or a passing CI run alone cannot establish independent review. If review is pending, say so. For changes outside the sensitive scope, record why review is optional.
