@@ -60,7 +60,7 @@ def add_user(con, sid, seq, ms):
                  json.dumps({"text": SECRET_TEXT, "time": {"created": ms}}, separators=(",", ":"))))
 
 
-def add_assistant(con, sid, seq, created, first, streamed, out, finish="stop", reasoning=5, input_=999,
+def add_assistant(con, sid, seq, created, first, streamed, out, finish="stop", reasoning=0, input_=999,
                   cache=888, raw=None, completed=None, data_override=None):
     data = {"tokens": {"output": out, "reasoning": reasoning, "input": input_, "cache": cache},
             "time": {}, "finish": finish, "rawFinish": raw or finish, "credentialID": SECRET_KEY,
@@ -179,6 +179,17 @@ class SingleStep(Base):
         add_part(self.con, SECRET_ID, mid, 0, "text")
         self.con.commit()
         self.assertEqual(self.sample(T0 + 1500), (100, "reply", T0 + 1000))
+
+    def test_hidden_reasoning_and_bursts_never_get_a_decode_clock(self):
+        for out, reasoning, expected in [(120, 80, (60, "reply", T0 + 2000)),
+                                         (2000, 0, (1000, "reply", T0 + 2000)), (6200, 0, None)]:
+            with self.subTest(out=out):
+                self.con.execute("DELETE FROM session_message")
+                self.con.execute("DELETE FROM session_part")
+                mid = add_assistant(self.con, SECRET_ID, 1, T0, T0 + 1600, T0 + 2000, out, reasoning=reasoning)
+                add_part(self.con, SECRET_ID, mid, 0, "text")
+                self.con.commit()
+                self.assertEqual(self.sample(T0 + 2500), expected)
 
     def test_stop_step_with_tool_part_is_refused(self):
         add_assistant(self.con, SECRET_ID, 1, T0, T0, T0 + 1000, 100, finish="stop")

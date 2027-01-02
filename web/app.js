@@ -79,7 +79,7 @@ function seat(){
 function layout(){
  // Keep W at zero while hidden so the observer repaints even if the old width returns. The outer lights need R >= 1.
  W=$('#radar').clientWidth;if(W<8){W=0;return}
- const st=$('#stage'),wide=innerWidth>1120;st.classList.remove('corner');
+ const oldR=R,oldLane=R&&[inn(0),out(0)],st=$('#stage'),wide=innerWidth>1120;st.classList.remove('corner');
  const fit=innerHeight-$('header').offsetHeight-$('#key').offsetHeight-44;
  R=Math.min(W/2-3,wide?Math.max(240,fit/2):W>=620?Math.max(300,(innerHeight-170)/2):400);
  // on a wide screen the words stand beside the scope, unless it would be clearly bigger with them above and below it
@@ -98,11 +98,23 @@ function layout(){
  for(let i=0;i<120;i++){const a=i*TAU/120,m=i%10===0,k=R-(m?10:5)*Z;g.strokeStyle=m?'#a2aebc':'#4d5965';g.beginPath();g.moveTo(cx+Math.cos(a)*k,cy+Math.sin(a)*k);g.lineTo(cx+Math.cos(a)*(R-1),cy+Math.sin(a)*(R-1));g.stroke()}
  g.font=face2(500,(R<220?12.5:14)*Z);g.textAlign='center';g.textBaseline='middle';
  pills=['Building','Waiting','Checks'].map((s,i)=>{const y=cy+ZONE[i][1]*R-(i?0:1),w=g.measureText(s).width+18*Z,h=(R<220?17:21)*Z;g.fillStyle='#090b0e';g.beginPath();g.roundRect(cx-w/2,y-h/2,w,h,h/2);g.fill();g.strokeStyle='#46535f';g.stroke();g.fillStyle='#c3cad3';g.fillText(s,cx,y+.5);return [cx-w/2,y-h/2,cx+w/2,y+h/2]});walls=null;
- crew(true);for(const k in pl){const o=pl[k];o.tx=o.lw=o.spot=undefined;if(!o.gone&&o.th!==null){if(o.wait!==0)o.r=goal(o);arc(o)}}sig='';
+ crew(true,oldLane);
+ for(const k in pl){
+  const o=pl[k];o.tx=o.lw=o.spot=undefined;
+  if(!o.gone&&o.th!==null){
+   if(o.g!==0&&o.wait!==0&&oldR!==R)o.r=goal(o);
+   arc(o);
+  }
+ }
+ sig='';
 }
 // how big a plane can be, so the fullest zone still has room
 function fit(n,jump){
- const top=R<220?.85:R<300?1.05:R<400?1.2:Math.min(2.6,Math.max(1.25,R/(wall?300:370))),z=Math.min(top,...n.map((c,i)=>c?Math.sqrt(Math.PI*(ZONE[i][1]**2-ZONE[i][0]**2)*R*R*.56/c)/36:9));
+ // Even equal speeds can pass at different radii. Reserve room for two
+ // jets without resizing them mid-pass when an airspeed changes.
+ // Leave the 9px tick marks and 4px padding on both sides of the lane.
+ const across=n[0]>1?((1-ZONE[0][0])*R-9-2*4)/(2*11+26):Infinity;
+ const top=R<220?.85:R<300?1.05:R<400?1.2:Math.min(2.6,Math.max(1.25,R/(wall?300:370))),z=Math.min(top,across,...n.map((c,i)=>c?Math.sqrt(Math.PI*(ZONE[i][1]**2-ZONE[i][0]**2)*R*R*.56/c)/36:9));
  if(jump||z<aim||z>aim*1.12||z===top)aim=Math.max(.35,z);
 }
 const pad=()=>(11*aim+4)/R, inn=g=>ZONE[g][0]+pad()+(g===2?5/R:0), out=g=>ZONE[g][1]-pad()-(g?0:9/R), pace=g=>TAU/TURN[g], keep=(g,r)=>Math.max(inn(g),Math.min(out(g),r));
@@ -111,13 +123,110 @@ function depth(o){
 }
 // with no ETA a plane keeps to the middle of its zone, or to one of a few lanes when the zone is too full for one circle
 const lanes=[0,0,0], goal=o=>keep(o.g,(o.f.first!=null?depth(o):inn(o.g)+((o.lane||0)+.5)/(lanes[o.g]||1)*(out(o.g)-inn(o.g)))+(o.dr||0)/R);
-// planes in a zone turn together. Two that get close ease apart, and the rest slowly even out.
+// At the middle of the building ring a nominal jet takes 64 seconds per lap.
+// Convert its share of that distance back to an angle at its actual radius.
+// Waiting and checks retain their own fixed turns.
+const motionRate=o=>o.f.speedReason==='waiting'?1:(airs.get(o.f.id)?.rate??meanRate);
+function fly(A,dt){
+ if(!dt||!A.length)return;
+ const lo=inn(0),hi=out(0),step=dt*flow*pace(0),nominal=step*(lo+hi)/2,gap=26*size/R;
+ const ease=Math.exp(-3*dt);
+ for(const o of A){
+  const target=motionRate(o),before=o.rate??target;
+  o.rate=target+(before-target)*ease;
+  o.travel=nominal*(before+o.rate)/2;
+  o.dr*=Math.max(0,1-dt*.6);
+ }
+ const pairs=neighbors(A,gap,true);
+ for(const o of A){
+  // Ease back toward the ETA lane. Pause that motion with the turn when
+  // someone points at a jet, or a stopped pair can slide into each other.
+  const r=o.r,dr=(goal(o)-r)*dt*1.5,limit=o.travel*.55;
+  const shift=(dr+o.u*dt*2.5)*flow;
+  o.r=r<lo||r>hi?r+dr:keep(0,r+Math.max(-limit,Math.min(limit,shift)));
+  // A lane change uses part of the same distance. Keep moving forward
+  // during takeoff or a change of stage, whose timing is independent.
+  const arc=Math.sqrt(Math.max(.36*o.travel**2,o.travel**2-(o.r-r)**2));
+  // The ring has already rotated by step. A jet may yield or move aside
+  // within this frame's bounds, but it cannot reverse or cross rings.
+  o.off-=step;
+  o.minOff=o.off+.1*arc/o.r;o.maxOff=o.off+2.2*nominal/o.r;
+  o.off+=arc/((o.r+r)/2);
+  o.minR=Math.min(o.r,Math.max(lo,r-nominal*1.2));
+  o.maxR=Math.max(o.r,Math.min(hi,r+nominal*1.2));
+ }
+ separate(pairs,gap,6);
+ for(const o of A)o.off=wrap(o.off);
+}
+// Remap a pass within the usable part of the ring, excluding the fixed-size
+// margins. A narrow screen can still compress a gap, even with flow at zero.
+// Correct it before the next paint, without advancing the turn or speed.
+function refitAir(A,[from,to],fresh){
+ const lo=inn(0),hi=out(0),gap=24*size/R;
+ if(from===lo&&to===hi||to<=from)return;
+ for(const o of A){
+  if(!fresh.has(o))o.r=keep(0,lo+(o.r-from)*(hi-lo)/(to-from));
+  o.minR=lo;o.maxR=hi;
+  o.minOff=o.off-gap/o.r;o.maxOff=o.off+gap/o.r;
+ }
+ separate(neighbors(A,gap,false),gap,16);
+ for(const o of A){o.off=wrap(o.off);o.th=rot[0]+o.off}
+}
+function neighbors(A,gap,steer){
+ // Walk forward from each jet only as far as its passing distance, including
+ // across the angle seam. Reuse this short list for the clearance checks.
+ const pairs=[],reach=Math.min(Math.PI,3*gap/inn(0));
+ A.sort((a,b)=>a.off-b.off);
+ for(let i=0;i<A.length;i++){
+  const p=A[i];
+  for(let j=i+1;j<i+A.length;j++){
+   const q=A[j%A.length],angle=q.off-p.off+(j>=A.length?TAU:0);
+   if(angle>=reach)break;
+   pairs.push(p,q);
+   const y=q.r-p.r;
+   if(steer&&p.travel/p.r>q.travel/q.r&&Math.abs(y)<gap*1.4){
+    // In the same lane, offer the quicker jet the inside of the bend.
+    const space=Math.sign(y||1)*(gap*1.4-Math.abs(y));
+    p.u-=space;q.u+=space;
+   }
+  }
+ }
+ return pairs;
+}
+function separate(pairs,gap,passes){
+ // Two simultaneous passes can ask the same plane to move in opposite
+ // directions. Resolve the actual gaps in turn, sharing the correction.
+ // Bound both the work and the displacement, even when the fleet changes.
+ for(let pass=0;pass<passes;pass++){
+  let clear=true;
+  for(let i=0;i<pairs.length;i+=2){
+   const p=pairs[i],q=pairs[i+1],y=q.r-p.r;
+   if(Math.abs(y)>=gap)continue;
+   const x=wrap(q.off-p.off)*(p.r+q.r)/2;
+   if(Math.abs(x)>=gap)continue;
+   const d=Math.hypot(x,y);
+   if(d>=gap)continue;
+   clear=false;
+   const push=(gap-d)/2,dx=d?x/d:1,dy=d?y/d:0;
+   yieldSpace(p,-dx,-dy,push);
+   yieldSpace(q,dx,dy,push);
+  }
+  if(clear)break;
+ }
+}
+function yieldSpace(o,x,y,push){
+ o.off=Math.max(o.minOff,Math.min(o.maxOff,o.off+x*push/o.r));
+ o.r=Math.max(o.minR,Math.min(o.maxR,o.r+y*push));
+}
 function spread(dt,now){
  const D=33*aim;for(let g=0;g<3;g++){const A=[];for(const k in pl){const o=pl[k];if(!o.gone&&!o.out&&o.g===g&&o.wait!==0&&o.th!==null){o.v=o.u=0;A.push(o)}}
-  const n=A.length;for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){const p=A[i],q=A[j],y=(p.r-q.r)*R;if(Math.abs(y)>=D)continue;const m=(p.r+q.r)/2*R;let x=wrap(p.off-q.off)*m;if(Math.abs(x)>=D)continue;const d=Math.hypot(x,y);if(d>=D)continue;if(Math.abs(x)<1)x=p.f.id<q.f.id?1:-1;
+  const w=dt*flow*pace(g);
+  if(!now&&g===0){fly(A,dt);continue}
+  const n=A.length;for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){const p=A[i],q=A[j],y=(p.r-q.r)*R;if(Math.abs(y)>=D)continue;const m=(p.r+q.r)/2*R;let x=wrap(p.off-q.off)*m;
+    if(Math.abs(x)>=D)continue;const d=Math.hypot(x,y);if(d>=D)continue;if(Math.abs(x)<1)x=p.f.id<q.f.id?1:-1;
     const k=(D-d)/2;p.v+=Math.sign(x)*k;q.v-=Math.sign(x)*k;const e=y/Math.max(d,1)*k*.6;p.u+=e;q.u-=e}
   if(n>1){A.sort((a,b)=>a.off-b.off);A.forEach((o,i)=>{const a=A[(i+n-1)%n].off-(i?0:TAU),b=A[(i+1)%n].off+(i===n-1?TAU:0);o.v+=((a+b)/2-o.off)*o.r*R*(now?.1:.25*dt)})}
-  const w=dt*flow*pace(g);for(const o of A){const m=o.v/(o.r*R);o.off=wrap(o.off+(now?m*.5:Math.max(-.7*w,Math.min(4*w,m*Math.min(1,dt*3)))));o.dr=((o.dr||0)+(now?o.u*.5:o.u*Math.min(1,dt*3)))*(now?.97:1-Math.min(1,dt*.6));if(now)o.r=goal(o)}}
+  for(const o of A){const m=o.v/(o.r*R);o.off=wrap(o.off+(now?m*.5:Math.max(-.7*w,Math.min(4*w,m*Math.min(1,dt*3)))));o.dr=((o.dr||0)+(now?o.u*.5:o.u*Math.min(1,dt*3)))*(now?.97:1-Math.min(1,dt*.6));if(now)o.r=goal(o)}}
 }
 const ringOf=s=>!up(s)?null:s[1]==='check'?2:s[1]==='line'||s[1]==='hold'?1:0;
 const lit=f=>sel.k==='home'||sel.k==='fuel'||sel.k==='new'||(sel.k==='flight'&&sel.id===f.id)||(sel.k==='project'&&sel.id===f.p)||(sel.k==='clash'&&(group(sel.id)?.up.includes(f.id)??true));
@@ -138,7 +247,7 @@ function touchdown(){
 }
 const retire=o=>{if(hover===o.f.id)hover=null;o.b.remove();delete pl[o.f.id]};
 // who is on the scope, and in which zone
-function crew(jump){
+function crew(jump,oldLane){
  if(!W)return;
  const ord=Object.keys(P),nu=new Set();
  for(const k in pl){const o=pl[k];if(!by[k]){if(jump||o.wait===0)retire(o);else o.out=1}else o.f=by[k]}
@@ -152,15 +261,29 @@ function crew(jump){
    return
   }
   if(!o||o.gone||o.wait===0){const n=pl[f.id]={f,b:o?o.b:button(f),th:null,r:s[1]==='air'&&t-s[0]<4&&!jump&&!calm.matches?1.05:null,g,a:0,h:[],off:0,dr:0,wait:null};n.b.style.display='';nu.add(n)}
-  else{o.out=0;if(o.g!==g){o.g=g;if(o.th!==null)o.off=wrap(o.th-rot[g])}}});
+  else{o.out=0;if(o.g!==g){o.g=g;o.rate=1;if(o.th!==null)o.off=wrap(o.th-rot[g])}}});
  const here=[0,1,2].map(g=>Object.values(pl).filter(o=>!o.out&&!o.gone&&o.g===g));
+ // A resize, tab return or full snapshot can include planes already in flight.
+ // In reduced motion a new flight or a stage change needs a static layout,
+ // but resizing or selecting an existing plane must preserve its position.
+ const arrange=calm.matches?here.some(all=>all.some(o=>o.lg!==o.g)):jump&&here.every(all=>all.every(o=>nu.has(o)));
+ if(calm.matches&&!oldLane)oldLane=[inn(0),out(0)];
  fit(here.map(a=>a.length),jump);if(jump||calm.matches)size=aim;
  here.forEach((all,g)=>{const n=Math.max(1,Math.ceil(all.length*36*aim/(TAU*(inn(g)+out(g))/2*R)));
   if(n!==lanes[g]){lanes[g]=n;[...all].sort((a,b)=>(a.off+TAU)%TAU-(b.off+TAU)%TAU).forEach((o,i)=>o.lane=i%n)}else all.filter(o=>nu.has(o)||o.lane===undefined||o.lg!==g).forEach(o=>{const c=Array(n).fill(0);all.forEach(x=>{if(x!==o&&x.lg===g)c[x.lane]++});o.lane=c.indexOf(Math.min(...c))});all.forEach(o=>o.lg=g);
   const set=o=>{if(o.r===null||jump&&o.r>1)o.r=goal(o);o.th=rot[g]+o.off;if(o.r<1)arc(o)};
-  if(jump||calm.matches){all.sort((a,b)=>ord.indexOf(a.f.p)-ord.indexOf(b.f.p)).forEach((o,i)=>{o.off=wrap(i*TAU/all.length);o.lane=i%n;o.dr=0;o.th=0;o.r=goal(o)});return}
+  if(arrange){
+   all.sort((a,b)=>ord.indexOf(a.f.p)-ord.indexOf(b.f.p)).forEach((o,i)=>{
+    o.off=wrap(i*TAU/all.length);o.lane=i%n;o.th=0;
+    // Break ties for coincident ETAs so the initial spacing pass can
+    // separate neighbors radially before the first frame.
+    o.dr=g===0&&o.f.first!=null?o.lane-(n-1)/2:0;
+    o.r=goal(o);
+   });return
+  }
   all.filter(o=>nu.has(o)).forEach(o=>{const z=all.filter(x=>x.th!==null).map(x=>(x.off+TAU)%TAU).sort((x,y)=>x-y);let best=-1,at=0;z.forEach((x,i)=>{const nx=i+1<z.length?z[i+1]:z[0]+TAU;if(nx-x>best){best=nx-x;at=(x+nx)/2}});o.off=wrap(at);set(o);if(o.r>1)lights.push({k:0,th:o.th,c:P[o.f.p].c})})});
- if(jump||calm.matches){for(let i=0;i<160;i++)spread(1,true);here.forEach((all,g)=>all.forEach(o=>{o.th=rot[g]+o.off;arc(o)}))}
+ if(arrange){for(let i=0;i<160;i++)spread(1,true);here.forEach((all,g)=>all.forEach(o=>{o.th=rot[g]+o.off;arc(o)}))}
+ else if(oldLane)refitAir(here[0],oldLane,nu);
 }
 function tags(){
  for(const k in pl){const o=pl[k],f=o.f,s=phase(f);if(!s||o.gone)continue;const T=o.b.firstChild,G=groupOf(f.id);let cls='',x='';
@@ -184,10 +307,14 @@ function move(dt){
   if(o.wait===0){
    if(pulse.k>=APPROACH){retire(o);continue}
    o.r=o.from+(CORE-o.from)*pulse.k/APPROACH;o.ang=o.th+Math.PI;
-  }else{const b=goal(o);o.th=rot[o.g]+o.off;o.r=calm.matches?b:o.r+(b-o.r)*Math.min(1,dt*1.5)}
+  }else{
+   o.th=rot[o.g]+o.off;
+   if(calm.matches){if(o.g!==0||o.r>1||o.r<ZONE[0][0])o.r=goal(o)}
+   else if(o.g!==0||o.out)o.r+=(goal(o)-o.r)*Math.min(1,dt*1.5);
+  }
   const x=cx+Math.cos(o.th)*o.r*R,y=cy+Math.sin(o.th)*o.r*R,l=o.h.at(-1);
   // it points along its circle, tilted by how fast it's moving in or out. That comes from its speed, not from the last step, which on a fast screen is too small to tell
-  if(o.wait!==0){const vr=dt>0&&o.pr!==undefined&&!calm.matches?(o.r-o.pr)*R/dt:0,vt=dt>0&&o.pt!==undefined?wrap(o.th-o.pt)*o.r*R/dt:0;o.ang=o.th+Math.PI/2-(Math.abs(vr*dt)<40?Math.atan2(vr,Math.max(vt,.5*pace(o.g)*o.r*R)):0);o.pr=o.r;o.pt=o.th}
+  if(o.wait!==0){const vr=dt>0&&o.pr!==undefined&&!calm.matches?(o.r-o.pr)*R/dt:0,vt=dt>0&&o.pt!==undefined?wrap(o.th-o.pt)*o.r*R/dt:0;o.ang=o.th+Math.PI/2-(Math.abs(vr*dt)<40?Math.atan2(vr,Math.max(vt,o.g===0?1e-5:.5*pace(o.g)*o.r*R)):0);o.pr=o.r;o.pt=o.th}
   if(!l||Math.hypot(x-l[0],y-l[1])>3.2)o.h.push([x,y]);
   o.x=x;o.y=y;let d=0,i=o.h.length-1;const long=(o.wait===0?150:92)*size;for(;i>0;i--){d+=Math.hypot(o.h[i][0]-o.h[i-1][0],o.h[i][1]-o.h[i-1][1]);if(d>long)break}if(i>0)o.h.splice(0,i);
   if(calm.matches)arc(o);
@@ -226,12 +353,71 @@ function settleTag(o,L){
 const intv=n=>Number.isInteger(n)&&n>=0, fmt=n=>n.toLocaleString('en-US');
 const lines=f=>intv(f.linesChanged);
 const SEE={tests:'running tests',tool:'running a tool',waiting:'waiting',idle:'idle'};
-// How a positive speed was measured. Only these exact keys are shown; anything else falls back to the plain estimate note.
-const BASIS={decode:'Measured from the live output stream.',reply:'Measured from the last reply.',api:'Reported API time.',recent:'Estimated from recent replies.'};
-function airspeed(f){
- const speed=f.airspeed,reason=intv(speed)&&!speed&&Object.hasOwn(SEE,f.speedReason??'')?SEE[f.speedReason]:'',now=intv(speed)?(speed?fmt(speed)+' tok/s':'0 tok/s'+(reason?' ('+reason+')':'')):'';
- // A quiet plane has no live reading, so its old value is not shown as current.
- return `<dt>Airspeed</dt><dd class="ai${now?'':f.stale?'':' unk'}">${f.stale?'No reading':now||'Not known'}<small>${f.stale?'Quiet, may be out of date. ':speed>0?(Object.hasOwn(BASIS,f.speedBasis??'')?BASIS[f.speedBasis]:'Estimated from recent replies.'):''}</small></dd>`;
+// A timestamp belongs to a measurement, never to the enclosing snapshot or
+// heartbeat. Old reporters still carry an integer and sometimes a basis.
+const SAMPLE={
+ stream:'Measured from the output stream.',visible:'Timed visible output.',decode:'Timed from first to last token.',
+ reply:'Estimated over the last reply.',recent:'Estimated from recent replies.',turn:'Estimated over the whole turn.'
+};
+const BASIS={decode:'Measured from the output stream.',reply:SAMPLE.reply,api:'Reported API time.',recent:SAMPLE.recent};
+const airs=new Map(),multiply=tps=>Math.max(.55,Math.min(1.8,Math.sqrt(tps/40)));
+let meanRate=1,airDue=0;
+function reading(f,m,now){
+ const s=phase(f),speed=f.airspeed,q=f.airspeedSample;
+ if(f.stale||up(s)&&m&&(m.quiet||!m.heard||now-m.heard>45000))return {value:'No reading',note:'Quiet, may be out of date.'};
+ if(m?.ok===false)return;
+ if(m&&up(s))airDue=Math.min(airDue,m.heard+45001);
+ const reason=speed===0&&typeof f.speedReason==='string'&&Object.hasOwn(SEE,f.speedReason)?SEE[f.speedReason]:'';
+ const zero=speed===0?{value:'0 tok/s'+(reason?' ('+reason+')':''),tag:'0 tok/s',board:reason||'0 tok/s'}:null;
+ if(s[1]!=='air'||reason==='waiting')return zero;
+ const timed=Number.isInteger(q?.at)&&typeof q.basis==='string'&&Object.hasOwn(SAMPLE,q.basis)&&
+  Number.isFinite(q.tps)&&q.tps>0&&q.tps<=3000;
+ if(timed){
+  const age=now-q.at;
+  // Don't resurrect the same expired measurement through its legacy mirror.
+  const stream=q.basis==='stream',ttl=stream?15000:120000;
+  if(age<0||age>ttl)return zero;
+  const live=stream&&linked&&speed!==0;
+  airDue=Math.min(airDue,q.at+ttl+1,live?Infinity:(Math.floor(now/1000)+1)*1000);
+  const estimate=['reply','recent','turn'].includes(q.basis);
+  const value=(estimate?'≈':'')+(q.tps<.01?'<0.01':fmt(q.tps))+' tok/s · '+(live?'Live':Math.floor(age/1000)+'s ago');
+  const note=SAMPLE[q.basis],status=reason&&reason[0].toUpperCase()+reason.slice(1);
+  const tag=(reason?({tool:'Tool',tests:'Tests',idle:'Idle'}[f.speedReason]+' · '):'')+value;
+  return {rate:multiply(q.tps),tag,board:status?status+' · '+value:tag,
+   value:status||value,note:status?'Last reading '+value+'. '+note:note};
+ }
+ if(!intv(speed)||speed>100000||!speed)return zero;
+ const basis=typeof f.speedBasis==='string'&&Object.hasOwn(BASIS,f.speedBasis)?f.speedBasis:'recent';
+ const value=(basis==='recent'||basis==='reply'?'≈':'')+fmt(speed)+' tok/s';
+ return {rate:multiply(speed),tag:value+' · age N/A',board:value+' · age unknown',value,note:BASIS[basis]+' Age unknown.'};
+}
+// Share one pass across motion, the scope and the Board. Only the animation
+// can use the fleet average. Recheck age on the existing frame clock.
+function readAirspeeds(now){
+ const machines=new Map(side.machines.map(m=>[m.name,m]));
+ let sum=0,count=0;
+ airDue=Infinity;
+ airs.clear();
+ for(const f of F){
+  const a=reading(f,machines.get(f.on),now);
+  if(!a)continue;
+  airs.set(f.id,a);
+  if(a.rate){sum+=a.rate;count++}
+ }
+ meanRate=count?sum/count:1;
+}
+function paintAirspeeds(){
+ if(sel.k==='flight'){
+  const el=$('#panel .ai'),a=airs.get(sel.id);
+  if(el){
+   el.classList.toggle('unk',!a);
+   fill(el,esc(a?.value||'Not known')+(a?.note?'<small>'+esc(a.note)+'</small>':''));
+  }
+ }
+ if(view==='board')for(const f of F){
+  const el=rowEls[f.id]?.speed,value=airs.get(f.id)?.board||'';
+  if(el&&el.textContent!==value)el.textContent=value;
+ }
 }
 function elevation(f){
  const n=f.linesChanged,text=lines(f)?`${fmt(n*10)} ft`:'';
@@ -250,8 +436,9 @@ function names(g,L,dt){
   if(o.lw?.[0]!==k){g.font=face2(600,fs);const a=g.measureText(f.cs).width;g.font=face2(500,fs*.94);o.lw=[k,Math.max(a,sub?g.measureText(sub).width:0)]}
   const w0=o.lw[1],ready=!f.stale&&!late(f,s)&&!groupOf(f.id),plain=ready&&/^[A-Z]{2} \d/.test(f.cs||'')&&!!f.on&&up(s);
   // Desktop radar labels only, while there is room for them, and never on an alert, a quiet plane or the selected flight's info card.
-  const data=[f.airspeed??'',f.linesChanged??''].join('|'),ik=wide&&few&&plain?['m',data,!!f.stale,f.late!=null,!!groupOf(f.id),f.cs||'',f.name||'',f.on||''].join('|'):'';
-  if(o.ik!==ik){o.ik=ik;o.it=ik&&(intv(f.airspeed)||lines(f))?[intv(f.airspeed)?fmt(f.airspeed)+' tok/s':'',lines(f)?fmt(f.linesChanged*10)+' ft':''].filter(Boolean).join(' · '):''}
+  const reading=wide&&few&&plain?airs.get(f.id)?.tag||'':'';
+  const ik=wide&&few&&plain?reading+'|'+(f.linesChanged??''):'';
+  if(o.ik!==ik){o.ik=ik;o.it=ik?[reading,lines(f)?fmt(f.linesChanged*10)+' ft':''].filter(Boolean).join(' · '):''}
   const mk=o.it+'|'+fs;if(o.mk!==mk){o.mk=mk;g.font=face2(500,fs*.82);o.iw=o.it?g.measureText(o.it).width:0}
   // A third line sits under the callsign and, when there is one, the ETA. Its box is the size of what is drawn, and no bigger.
   const note=!!o.it,base=(sub?2:1)*lh,full=note?base+lh:base,W1=note?Math.max(w0,o.iw):w0;
@@ -732,7 +919,7 @@ flight(id){
    `<dl><dt>Status</dt><dd>${esc(s[3]||NOW[s[1]])}</dd>` +
    (f.at?`<dt>Working on</dt><dd>${esc(f.at)}</dd>`:'') +
    luggageDetails(f) +
-   airspeed(f) + elevation(f) +
+   '<dt>Airspeed</dt><dd class="ai"></dd>' + elevation(f) +
    `<dt>Machine</dt><dd>${esc(f.on||'Not known, only seen on GitHub')}</dd>` +
    `<dt>Agent</dt><dd>${esc(f.by)}${f.via?', in '+VIA[f.via]:''}</dd>` +
    (up(s)?flightCrew(f):'') +
@@ -868,7 +1055,8 @@ const note=(f,s)=>{const m=lands(f,s),d=m!==null&&!isToday(m)?' '+day(m):'';if(s
 const few=f=>{const l=prs(f);return l.slice(0,2).join(', ')+(l.length>2?' +'+(l.length-2):'')};
 const tx=c=>`<span class="tx ${c}"><span></span></span>`, spoken='<span class="vh"></span>';
 function newRow(f){const r=document.createElement('tr');r.dataset.f=f.id;
- r.innerHTML=`<td><b class="vh"></b>${tiles(Math.max(7,f.cs.length))}${tx('pr')}</td><td>${tx('job')}</td><td>${tx('pj')}</td><td>${tx('by')}${tx('on')}</td><td>${spoken}${tiles(9)}</td><td>${spoken}${tiles(8)}<span aria-hidden="true">${tx('nt')}</span></td>`;
+ r.innerHTML=`<td><b class="vh"></b>${tiles(Math.max(7,f.cs.length))}${tx('pr')}</td><td>${tx('job')}<small class="board-speed"></small></td><td>${tx('pj')}</td><td>${tx('by')}${tx('on')}</td><td>${spoken}${tiles(9)}</td><td>${spoken}${tiles(8)}<span aria-hidden="true">${tx('nt')}</span></td>`;
+ r.speed=r.querySelector('.board-speed');
  r.w=[...r.querySelectorAll('.flap')].map(w=>[...w.children]);r.w.flat().forEach(s=>{s.c=s.to=' ';s.k=s.tk='';face(s,' ','')});r.x=[...r.querySelectorAll('.tx')];r.v=[...r.querySelectorAll('.vh')];return r}
 function drawBoard(){
  const l=F.filter(f=>{const s=phase(f);return up(s)||isToday(s[0])&&(boardAll||t-s[0]<60)}).sort((a,b)=>{const x=phase(a),y=phase(b);return rank(a)-rank(b)||(up(x)?(a.due??1e9)-(b.due??1e9)||aloft(a)-aloft(b):y[0]-x[0])});
@@ -1286,7 +1474,10 @@ function tick(dt,force){
   e.innerHTML=`${cell(m)}<small aria-hidden="true">:${cell(String(second%60).padStart(2,'0'))}</small>\u00a0${z}`;
  }
  const s=Math.floor(t)+F.map(f=>f.id+phase(f)[1]+phase(f)[2]+f.stale+f.due+f.cs+(f.links||[]).length+JSON.stringify([f.airspeed??null,f.linesChanged??null,f.speedReason??null,f.speedBasis??null])+(f.help||0)+(f.ask?f.ask.id+JSON.stringify(f.ask.sent||0):'')).join()+JSON.stringify([sel,CLASH,markErr,boardAll,linked,narrow(),room(),side.machines.map(m=>[m.heard>0,m.quiet,m.ok,m.cant]),side.github.ok,side.fuel,side.dark,side.copy,side.refresh,view==='terminal'?CREW:[worries(),!CREW,sel.k==='flight'&&serving(sel.id)]]);
- if(s!==sig||force){sig=s;head();gauges();const grew=key();if(grew&&view==='tower'&&innerWidth>1120)layout();crew(force==='jump');tags();if(view==='board')drawBoard();badge();if(view==='terminal')drawTerminal();drawPanel()}
+ const redraw=s!==sig||force,now=instant(t),read=redraw||now>=airDue;
+ if(read)readAirspeeds(now);
+ if(redraw){sig=s;head();gauges();const grew=key();if(grew&&view==='tower'&&innerWidth>1120)layout();crew(force==='jump');tags();if(view==='board')drawBoard();badge();if(view==='terminal')drawTerminal();drawPanel()}
+ if(read)paintAirspeeds();
  if(view==='tower')move(dt);
 }
 function changeZone(value){

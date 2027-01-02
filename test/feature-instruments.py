@@ -88,13 +88,84 @@ class Speed(Base):
     def test_claude_dedup_takes_max_across_timestamps(self):
         path = self.dir / "c.jsonl"
         write(path, claude_row(10, "m1", 60), claude_row(12, "m1", 60),
-              claude_row(14, "m1", 90),  # streamed repeat of same id: max 90, never summed/retimed
+              claude_row(14, "m1", 90),  # streamed repeat of same id: max 90, never summed
               claude_row(16, "m2", 60))
         ins = r.Instruments()
         # m1 at its last update (14) has max 90; m2 at 16 has 60; 60 over 2s = 30/s
         self.assertEqual(ins.native_speed("claude", str(path), T0 + 20, T0), (30, None))
         st = next(iter(ins.sessions.values()))
         self.assertEqual(sorted(v[1] for v in st["replies"].values()), [60, 90])
+
+    def test_claude_repeated_final_usage_ends_at_last_block(self):
+        path = self.dir / "blocks.jsonl"
+        thinking = claude_row(3, "m2", 1000)
+        thinking["message"].update(content=[{"type": "thinking"}], stop_reason="tool_use")
+        final = claude_row(23, "m2", 1000)
+        final["message"]["stop_reason"] = "tool_use"
+        write(path, claude_row(1, "m1", 50), thinking)
+        job = {"id": "flight", "via": "claude", "_native": str(path),
+               "runs": [{"n": 1, "status": "running", "started": at(0), "asked": at(0)}]}
+        ins = r.Instruments()
+        def reading(sec):
+            with patch.object(r.time, "time", return_value=T0 + sec):
+                return r.Work().add([job], ins)[0]["airspeedSample"]
+        self.assertEqual(reading(5)["at"], r.Activity.stamp(at(3)))
+        write(path, final)
+        expected = {"tps": 45, "at": r.Activity.stamp(at(23)), "basis": "recent"}
+        self.assertEqual(reading(30), expected)
+        self.assertEqual(reading(41), expected)
+        self.assertEqual(len(next(iter(ins.sessions.values()))["replies"]), 2)
+
+    def test_claude_repeat_cannot_extend_across_user_or_tool_result(self):
+        path = self.dir / "boundaries.jsonl"
+        prior = claude_row(1, "m1", 50)
+        tool = claude_row(3, "m2", 1000, tool="Bash", command="sleep 5")
+        write(path, prior, tool, claude_result(8, "tm2"), claude_row(23, "m2", 1000))
+        self.assertEqual(r.Instruments()._file_reading("claude", str(path), T0 + 30, T0), (None, None))
+        user = {"type": "user", "timestamp": at(8), "message": {"content": SECRET}}
+        write(path, prior, claude_row(3, "m2", 1000), user, claude_row(23, "m2", 1000), mode="w")
+        self.assertIsNone(r.Instruments().native_speed("claude", str(path), T0 + 30, T0))
+
+    def test_claude_new_tool_after_result_in_same_message(self):
+        for name, command, reason in (("mcp__x__y", None, "tool"), ("Bash", "pytest -q", "tests")):
+            with self.subTest(reason=reason):
+                path = self.dir / (reason + ".jsonl")
+                first = claude_row(3, "m2", 1000, tool="Bash", command="ls")
+                second = claude_row(12, "m2", 1000, tool=name, command=command)
+                second["message"]["content"][-1]["id"] = "B"
+                write(path, claude_row(1, "m1", 50), first, claude_result(4, "tm2"), second)
+                job = {"id": "flight", "via": "claude", "_native": str(path),
+                       "runs": [{"n": 1, "status": "running", "started": at(0), "asked": at(0)}]}
+                ins = r.Instruments()
+                with patch.object(r.time, "time", return_value=T0 + 30):
+                    blocked = r.Work().add([job], ins)[0]
+                self.assertEqual((blocked.get("airspeed"), blocked.get("speedReason")), (0, reason))
+                self.assertNotIn("airspeedSample", blocked)
+                write(path, claude_result(40, "B"), claude_row(45, "m3", 300))
+                with patch.object(r.time, "time", return_value=T0 + 50):
+                    reply = r.Work().add([job], ins)[0]
+                self.assertNotIn("speedReason", reply)
+                self.assertEqual(reply.get("airspeedSample"),
+                                 {"tps": 60, "at": r.Activity.stamp(at(45)), "basis": "recent"})
+
+    def test_claude_old_block_cannot_reopen_completed_tool(self):
+        path = self.dir / "duplicate.jsonl"
+        tool = claude_row(3, "m2", 1000, tool="Bash", command="ls")
+        write(path, tool, claude_result(4, "tm2"), dict(tool, timestamp=at(2)), tool)
+        self.assertEqual(r.Instruments()._file_reading("claude", str(path), T0 + 30, T0), (None, None))
+
+    def test_claude_parallel_tools_do_not_shorten_the_reply(self):
+        path = self.dir / "parallel.jsonl"
+        second = claude_row(12, "m2", 1000, tool="Bash", command="pytest -q")
+        second["message"]["content"][-1]["id"] = "second"
+        for first_at in (3, 8):
+            with self.subTest(first_at=first_at):
+                text = [claude_row(3, "m2", 1000)] if first_at == 8 else []
+                first = claude_row(first_at, "m2", 1000, tool="Bash", command="ls")
+                write(path, claude_row(1, "m1", 50), *text, first, second,
+                      claude_result(13, "tm2"), claude_result(14, "second"), mode="w")
+                self.assertEqual(r.Instruments()._file_reading("claude", str(path), T0 + 15, T0),
+                                 ((91, "recent", r.Activity.stamp(at(12))), None))
 
     def test_claude_repeat_same_count_is_a_new_reply(self):
         path = self.dir / "c.jsonl"
@@ -121,6 +192,24 @@ class Speed(Base):
         self.assertEqual(ins2.native_speed("codex", str(p2), T0 + 16, T0), (15, None))
         st2 = next(iter(ins2.sessions.values()))
         self.assertNotIn(1000, [v[1] for v in st2["replies"].values()])
+
+    def test_codex_parallel_tools_do_not_shorten_the_reply(self):
+        path = self.dir / "parallel.jsonl"
+        write(path, codex_row(1, 1, 50, last=50),
+              codex_call(3, 2, "function_call", call_id="one", name="exec_command", arguments="ls"),
+              codex_call(12, 3, "function_call", call_id="two", name="exec_command", arguments="ls"),
+              codex_row(13, 4, 1050, last=1000),
+              codex_call(14, 5, "function_call_output", call_id="one"),
+              codex_call(14, 6, "function_call_output", call_id="two"))
+        self.assertEqual(r.Instruments()._file_reading("codex", str(path), T0 + 15, T0),
+                         ((83, "recent", r.Activity.stamp(at(13))), None))
+
+    def test_recent_deducts_finished_wait_even_with_a_parallel_tool(self):
+        # The 2s wait finished before the reply. The second tool outlasted it.
+        gaps = [(3, 5), (6, 14)]
+        self.assertEqual(r.Instruments.rate([(1, 50), (13, 1000)], 0, gaps=gaps), 100)
+        # A measured request still rejects any overlap, even with a parallel tool.
+        self.assertIsNone(r.Instruments.rate([(13, 1000, 12)], 0, gaps=[(6, 14)]))
 
     def test_tool_wait_and_test_time_excluded_and_zero_while_blocked(self):
         path = self.dir / "t.jsonl"
@@ -204,7 +293,8 @@ class Speed(Base):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(offsets[-1], first_off, "second sample reads from the prior offset, not from 0")
         self.assertEqual(sent2[0].get("airspeed"), 30)
-        self.assertEqual(sent3[0].get("airspeed"), 23)  # replies 8,10,12,16: 60/2 + 60/2 + 60/4 = 180/8
+        self.assertEqual(sent3[0].get("airspeed"), 15)  # latest pair, 60/4, no synthetic average
+        self.assertEqual(sent3[0]["airspeedSample"], {"tps": 15, "at": r.Activity.stamp(at(16)), "basis": "recent"})
 
     def test_stale_idle_missing_evidence(self):
         path = self.dir / "c.jsonl"
@@ -443,13 +533,16 @@ class GitAndIncident(Base):
         base, root_ = self.make_repo()
         (root_ / "a.py").write_text("one\nTWO\n")
         ins = r.Instruments()
-        j = self.job(root_, id="j", airspeed=5, speedReason="idle", linesChanged=7)
+        j = self.job(root_, id="j", airspeed=5, speedReason="idle", linesChanged=7,
+                     airspeedSample={"text": SECRET}, speedBasis="reply")
         out = r.Work().add([j], ins)
         for k in ("_root", "_native", "_provider", "_t3_root", "_run_id"):
             self.assertNotIn(k, out[0])
             for run in out[0]["runs"]: self.assertNotIn(k, run)
         # invalid values for the optional fields are dropped too (the job itself had no valid estimate)
         self.assertNotEqual(out[0].get("airspeed"), 5)
+        self.assertNotIn("airspeedSample", out[0])
+        self.assertNotIn("speedBasis", out[0])
         self.assertNotIn("speedReason", out[0])
         wire = json.dumps(out)
         for private in (str(self.dir), SECRET, "outputTokens", "tokensPerSec", "speedMs"):
@@ -508,8 +601,8 @@ class T3Projection(Base):
         self.assertIsNotNone(st)
         # the last post-reset reply (20) must be in replies (not dropped with the reset baseline)
         stt = next(iter(ins2.sessions.values()))
-        self.assertEqual([v[1] for v in stt["replies"].values()], [50, 60, 10, 20])
-        # unequal sweeps: multiple deltas sum true output tokens only
+        self.assertEqual([v[1] for v in stt["replies"].values()], [10, 20])
+        # Unequal sweeps use only the latest delta over its own interval.
         u = self.dir / "uneq.jsonl"
         rows = [
             {"timestamp": at(8), "ordinal": 1, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 900, "output_tokens": 0}}}},
@@ -518,8 +611,8 @@ class T3Projection(Base):
             {"timestamp": at(14), "ordinal": 4, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 1300, "output_tokens": 200}}}},
         ]
         write(u, *rows, mode="w")
-        # output deltas 100, 60, 40; rate counts replies after the first baseline: 60 at 12 (10->12, 2s), 40 at 14 (12->14, 2s) => 100/4 = 25/s; input in total_tokens ignored
-        self.assertEqual(r.Instruments().native_speed("codex", str(u), T0 + 15, T0), (25, None))
+        # Output deltas 100, 60, 40. Only the final 40 over 2 s is current.
+        self.assertEqual(r.Instruments().native_speed("codex", str(u), T0 + 15, T0), (20, None))
 
     def test_missing_file_drops_provider_mapping_and_prunes_paths(self):
         base, root_ = self.make_repo()
@@ -855,7 +948,8 @@ class ReplyRate(Base):
               codex_row(10, 2, total=1060, last=60),
               {"timestamp": at(10), "ordinal": 2, "type": "event_msg", "payload": {"type": "token_count", "turn_id": "turn-1",
                "info": {"last_token_usage": {"output_tokens": 60}, "total_token_usage": {"total_tokens": 1060, "output_tokens": 60}}}})
-        self.assertEqual(r.Instruments().native_speed("codex", str(path), T0 + 14, T0), (20, None))
+        # An open task is not a completed response or a matched completed turn.
+        self.assertIsNone(r.Instruments().native_speed("codex", str(path), T0 + 14, T0))
         # explicit durationMs on the token_count payload, one completed reply only
         p2 = self.dir / "codex-dur.jsonl"
         write(p2, {"timestamp": at(10), "ordinal": 5, "type": "event_msg", "payload": {"type": "token_count", "durationMs": 2000,

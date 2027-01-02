@@ -315,3 +315,7 @@ nav a{white-space:nowrap;flex:none}.fuel .tank{min-width:0}.fuel .tank>:not(.nm)
 .wall .radio-toggle .radio-receiver{width:30px;height:30px}
 @media(max-width:760px){.wall header .clock{margin:0 56px 0 0}.wall .clock-face{width:auto}.wall .radio-panel{right:12px}}
 @media(max-width:360px){.wall .clock time{font-size:22px}}
+/* Keep the reading below the job, independent of the Board's animated tiles. */
+.board-speed:not(:empty){display:block;font-size:14px;color:var(--mid);font-variant-numeric:tabular-nums}
+@media(min-width:1121px){.tx.job:has(+.board-speed:not(:empty)) button{-webkit-line-clamp:1}}
+.ai{font-variant-numeric:tabular-nums}

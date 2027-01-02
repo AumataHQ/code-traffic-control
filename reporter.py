@@ -379,7 +379,8 @@ class Work:
                 work.append({"repo": self.repos[r], "place": stable(g["common"]), "dir": stable(r), "branch": g["branch"], "base": iso(g["at"]), "files": sorted(files)[: self.MOST]})
                 if j.get("_turn_wrote") is not None and r not in turns[j["id"]]: work[-1]["historical"] = True
             sent = {k: v for k, v in j.items() if k[0] != "_"}
-            sent.pop("airspeed", None); sent.pop("speedReason", None); sent.pop("linesChanged", None)
+            for field in ("airspeed", "airspeedSample", "speedBasis", "speedReason", "linesChanged"):
+                sent.pop(field, None)
             out.append({**sent, "work": work})
         self.luggage.finish(jobs, out, owners)
         if instruments: instruments.end(jobs, out, mine, users, turns, owners, work_snap)
@@ -1428,7 +1429,7 @@ class T3:
         cut = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=KEEP_HOURS)).strftime("%Y-%m-%dT%H:%M:%S")
         projects = {i: (n, w) for i, n, w in self.rows("select project_id,title,workspace_root from projection_projects")}
         over = ",".join("?" * len(OVER))
-        runs, asks, jobs, ids = {}, {}, [], {}
+        runs, asks, jobs, ids, attempts = {}, {}, [], {}, {}
         self.previous, self.observations = self.observations, {}
         self.previous_tests, self.ended_tests = self.ended_tests, {}
         run_id = "run_id" if "run_id" in self.columns["runs"] else "null"
@@ -1438,6 +1439,7 @@ class T3:
             f"select thread_id,ordinal,status,payload_json,{run_id},{provider} from {T}runs where requested_at>=? or completed_at>=? or status not in ({over}) order by ordinal", cut, cut, *OVER):
             j = json.loads(raw)
             ids[th, n] = rid
+            attempts[th, n] = j.get("activeAttemptId")
             self.providers[th, n] = prov
             runs.setdefault(th, []).append({"n": n, "status": st, "asked": j.get("requestedAt"), "started": j.get("startedAt"), "done": j.get("completedAt"), "model": (j.get("modelSelection") or {}).get("model")})
         for th, rid, kind, at in self.rows(f"select thread_id,runtime_request_id,kind,created_at from {T}runtime_requests where status='pending' order by created_at"):
@@ -1470,7 +1472,8 @@ class T3:
                          "app": p.get("providerInstanceId"), "runs": rs, "ask": ask, "prs": [] if ownership else self.opened(th, updated, p), "parent": parent, "subagent": subagent,
                          "_cwd": p.get("worktreePath") or root, "_wrote": set(self.wrote(th, updated)) if not ownership and lead["status"] not in OVER else (),
                          "via": "t3", "url": f"https://app.t3.codes/threads/{self.env}/{urllib.parse.quote(th, safe='')}" if self.env else None,
-                         "_provider": self.providers.get((th, lead["n"])), "_run_id": ids.get((th, lead["n"]))})
+                         "_provider": self.providers.get((th, lead["n"])), "_run_id": ids.get((th, lead["n"])),
+                         "_attempt_id": attempts[th, lead["n"]]})
             jobs[-1]["_turn_wrote"] = self.turn_wrote(th, self.latest[th], updated, lead["status"] in OVER)
             if (isinstance(pid, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}", pid)
                     and root and os.path.isabs(root)):
@@ -2109,7 +2112,7 @@ class Instruments:
         self.paths = {}        # (kind, nativeId) -> resolved session path or None
         self.gitcache = {}     # (root, job id) -> (at, signature, count or None)
         self.lines_seen = {}   # job id -> (run n, start, prs tuple, count)
-        self.t3_native = {}
+        self.t3_native, self.bindings = {}, {}
         self.live_air, self._air_sampled = {}, {}
         # One lazy reader per class, reused across reports so ProviderAir keeps its incremental
         # file offsets/miss cache and OpenCodeAir stays bound to the configured data home.
@@ -2155,10 +2158,6 @@ class Instruments:
     def nonneg(v):
         return v if type(v) is int and 0 <= v <= 100000 else None
 
-    @staticmethod
-    def window_ok(t, now, start):
-        return t is not None and start - 5 <= t <= now + 5 and now - t <= Instruments.WINDOW
-
     # ---- rate: true per-message tokens over real generation time only
     @staticmethod
     def _union(intervals):
@@ -2173,60 +2172,40 @@ class Instruments:
         return total
 
     @classmethod
-    def _reply_rate(cls, out, secs):
-        if secs < .025: return None  # a few ms is clock granularity, not generation time
-        r = out / secs
-        return int(r + .5) if 0 <= r <= 100000 else None
+    def _measure(cls, out, a, b, basis, gaps=()):
+        """One clock in seconds, one output count. Only estimates may deduct verified pauses."""
+        if not cls.nonneg(out) or a is None or b is None or not a < b: return None
+        block = cls._union((max(a, x), min(b, y)) for x, y in gaps if x < b and y > a)
+        if block and basis not in ("recent", "turn"): return None
+        span = round(b - a - block, 3)  # input clocks have millisecond precision
+        if not (.5 if basis in ("recent", "stream", "turn") else .25) <= span <= 1800: return None
+        if basis == "recent" and (span > 30 or b - a > cls.WINDOW): return None
+        speed = out / span
+        if not 0 < speed <= 3000: return None
+        return (int(speed + .5) if speed >= 1 else speed), basis, round(b * 1000)
+
+    @classmethod
+    def _reply_sample(cls, replies, start, now, gaps):
+        """Prefer a measured reply. For untimed records use only the latest valid pair."""
+        pts = sorted((r for r in replies if len(r) >= 2 and cls.nonneg(r[1]) and r[0] >= start
+                      and (now is None or 0 <= now - r[0] <= cls.WINDOW)), key=lambda r: r[0])
+        for r in reversed(pts):
+            if len(r) < 3 or not r[2]: continue
+            a = r[0] - r[2]
+            if a < start: continue
+            got = cls._measure(r[1], a, r[0], r[3] if len(r) > 3 else "reply", gaps)
+            if got: return got
+        for i in range(len(pts) - 1, 0, -1):
+            a, b = pts[i - 1], pts[i]
+            if (len(a) > 2 and a[2] is not None) or (len(b) > 2 and b[2] is not None): continue
+            # A tool that outlasts the reply may have run in parallel with generation.
+            got = cls._measure(b[1], a[0], b[0], "recent", [(x, y) for x, y in gaps if y <= b[0]])
+            if got: return got
 
     @classmethod
     def rate(cls, replies, start, now=None, gaps=()):
-        """Estimated output tokens/sec from measured reply timings.
-
-        A reply is (time, tokens[, generated_seconds]); generated_seconds is an explicit trustworthy
-        duration or start/end span from the same request, in which case one completed reply is enough
-        and measured rates are preferred (a measured clock that overlaps a recorded blocking
-        tool/wait interval is not trusted). Without direct clocks, a gap between consecutive untimed
-        replies is generation time only when it is at most 30s and no blocking tool/wait/test
-        interval is removed from it; a long gap or pause is never generation evidence. Each reply's
-        tokens count once per interval that generates them."""
-        pts = []
-        for r in replies:
-            if not r or len(r) < 2: continue
-            t, tok = r[0], r[1]
-            if not isinstance(t, (int, float)) or not isinstance(tok, (int, float)) or tok <= 0 or tok > 100000: continue
-            if now is not None and not (t >= now - cls.WINDOW - 5 and t <= now + 5): continue
-            if start is not None and t < start - 5: continue
-            gen = r[2] if len(r) > 2 and isinstance(r[2], (int, float)) and r[2] > 0 else None
-            if gen is not None and gen > 1800: gen = None
-            pts.append((t, tok, gen))
-        pts.sort(key=lambda x: x[0])
-        gaps_ = sorted((x, y) for x, y in gaps if y > x)
-        spans = [(max(start - 5 if start is not None else -1e18, x), y) for x, y in gaps_]
-        # 1. measured: a completed reply with its own generation clock (one reply is enough).
-        # A reply whose measured clock overlaps a recorded blocking tool/wait interval is skipped.
-        out = secs = 0.0
-        for t, tok, gen in pts:
-            if gen is None: continue
-            if any(x < t - .01 and y > t - gen + .01 for x, y in spans): continue
-            out += tok; secs += gen
-        if secs > 0:
-            r = cls._reply_rate(out, secs)
-            if r is not None: return r
-        # 2. estimated: untimed replies, each gap a clock only when no blocking tool/wait/test spans
-        # into it and the gap is short (no pause of >30s). Each reply counts once.
-        out = secs = 0.0
-        for i in range(1, len(pts)):
-            a, b = pts[i - 1], pts[i]
-            if a[2] is not None or b[2] is not None: continue
-            t0, t1 = a[0], b[0]
-            gap = t1 - t0
-            if gap > 30: continue  # long gap or pause: not generation evidence
-            block = cls._union([(max(t0, x), min(t1, y)) for x, y in gaps_ if y > t0 and x < t1])
-            elapsed = gap - block
-            if not .25 <= elapsed <= 30: continue
-            out += b[1]; secs += elapsed
-        if secs < .5: return None
-        return cls._reply_rate(out, secs)
+        got = cls._reply_sample(replies, start, now, gaps)
+        return got[0] if got else None
 
     # ---- native readers
     @staticmethod
@@ -2244,30 +2223,52 @@ class Instruments:
             if c: return "tool"
         return None
 
+    @staticmethod
+    def _reset_native(state):
+        # Preserve the file cursor and identity, never a partial clock across a lost boundary.
+        keep = {k: state[k] for k in ("path", "kind", "start", "run_key", "sampled", "offset", "binding", "inode", "mtime", "check") if k in state}
+        state.clear()
+        state.update(keep, replies={}, open_tools={}, done_tools=[], pending={}, wait_from=None,
+                     tool_from=None, test_from=None)
+
     def _tail(self, state, now):
-        """Only new complete lines from a bounded window at current EOF; half-written lines wait.
-        The first look starts at the tail, never at the start of a long session file."""
+        """Read new complete lines only. A rotation, truncation or skipped range resets all evidence."""
         try:
-            s = os.stat(state["path"])
-            if not os.path.isfile(state["path"]) or s.st_size > 1 << 30: return []
-            size = s.st_size
-            if state["offset"] > size:
-                state.update(offset=0, replies={}, tool_from=None, wait_from=None, test_from=None, open_tools={}, done_tools=[],
-                             last_total=None, prev_out=None, timed={}, pending={}, tasks={})
-            if state["offset"] < size - Activity.TAIL:
-                state["offset"], state["replies"], state["skipped"], state["timed"], state["pending"] = size - Activity.TAIL, {}, True, {}, {}
-            if size - state["offset"] > self.TAIL:
-                self.skips += 1
-                state["offset"] = size - self.TAIL; state["skipped"] = True
             with open(state["path"], "rb") as f:
-                f.seek(state["offset"]); data = f.read(min(self.TAIL, size - state["offset"]))
+                s = os.fstat(f.fileno())
+                size, inode = s.st_size, (s.st_dev, s.st_ino)
+                if not stat.S_ISREG(s.st_mode) or size > 1 << 30:
+                    self._reset_native(state)
+                    return []
+                offset = state["offset"]
+                changed = state.get("inode", inode) != inode or offset > size
+                if not changed and offset and state.get("check") and state.get("mtime") != s.st_mtime_ns:
+                    # A file can be truncated and regrow past the cursor between samples.
+                    f.seek(max(0, offset - 64))
+                    changed = hashlib.sha256(f.read(min(64, offset))).digest() != state["check"]
+                if changed:
+                    self._reset_native(state)
+                    state.pop("check", None)
+                    offset = 0
+                if size - offset > self.TAIL:
+                    self._reset_native(state)
+                    state.pop("check", None)
+                    self.skips += 1
+                    offset = size - self.TAIL
+                    state["skipped"] = True
+                state.update(inode=inode, mtime=s.st_mtime_ns, offset=offset)
+                if size == offset: return []
+                f.seek(offset)
+                data = f.read(size - offset)
         except OSError:
+            self._reset_native(state)
             return []
         end = data.rfind(b"\n")
         if end < 0: return []
         state["offset"] += end + 1
+        state["check"] = hashlib.sha256(data[max(0, end - 63):end + 1]).digest() if end >= 63 or not offset else None
         lines = data[:end].split(b"\n")
-        if state.pop("skipped", False) and lines: lines = lines[1:]
+        if state.pop("skipped", False): lines = lines[1:]
         return lines
 
     def _tool(self, state, t, kind, nm, rawc, call=None):
@@ -2277,14 +2278,17 @@ class Instruments:
         done = state.setdefault("done_tools", [])
         call = call if isinstance(call, str) and call else ("anon", t)
         if kind == "start":
-            why = self._blocking(rawc, nm or "")
-            if why and call not in tools: tools[call] = (t, why)
+            why = self._blocking(rawc, Activity.tool(nm)) or "tool"
+            state.pop("stream", None)
+            if call not in tools: tools[call] = (t, why)
         elif kind == "end":
-            if call in tools: done.append((tools.pop(call)[0], t))
-            else:
-                # a tool_use seen before our window end still closes when its output arrives
-                pass
-        if len(done) > 64: del done[:-64]
+            if call in tools:
+                a, _ = tools.pop(call)
+                if a <= t: done.append((a, t))
+                else: state["barrier"] = t
+            elif isinstance(call, str):
+                # The other boundary may have been lost to a bounded tail.
+                state["barrier"] = t
         vals = {"waiting": [], "tests": [], "tool": []}
         for a, why in tools.values(): vals[why].append(a)
         state["wait_from"] = min(vals["waiting"]) if vals["waiting"] else None
@@ -2306,8 +2310,8 @@ class Instruments:
         for k in keys:
             v = j.get(k)
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0: continue
-            sec = float(v) / 1000.0 if v > 1000 or k in ("durationMs", "duration_ms", "elapsedMs") else float(v)
-            if .025 <= sec <= 1800: return sec
+            sec = float(v) / 1000.0 if k.endswith(("Ms", "_ms")) or v > 1000 else float(v)
+            if sec <= 1800: return sec
         return None
 
     @staticmethod
@@ -2323,130 +2327,322 @@ class Instruments:
                 if ms: return ms / 1000.0
         return None
 
-    def _native(self, kind, state, now, start):
-        pending = state.setdefault("pending", {})   # turn/request starts seen in this session
-        timed = state.setdefault("timed", {})       # turn/request spans seen in this session
-        # A session that started on a turn record has one active turn: untagged replies use that clock.
-        def turn_clock(turn):
-            for key in (("turn:" + turn) if turn else None, "turn:" + (turn or "anon"), state.get("last_turn")):
-                if key and key in pending: return t, self.ts(pending[key])
-            return t, None
-        for raw in self._tail(state, now):
-            h = raw[:400]
-            try:
-                if kind == "claude":
-                    if b'"type":"assistant"' not in h and b'"type": "assistant"' not in h and b'"type":"user"' not in h and b'"type": "user"' not in h: continue
-                elif not any(k in h for k in (b'"token_count"', b'"function_call', b'"custom_tool_call', b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
-                    continue
-                j = json.loads(raw)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(j, dict): continue
-            t = self.ts(j.get("timestamp"))
-            if t is None or not start - 5 <= t <= now + 5: continue
-            if kind == "claude":
-                k = j.get("type")
-                m = j.get("message") if isinstance(j.get("message"), dict) else {}
-                parts = m.get("content") if isinstance(m.get("content"), list) else []
-                if k == "user":
-                    for p in parts:
-                        if isinstance(p, dict) and p.get("type") == "tool_result": self._tool(state, t, "end", None, None, p.get("tool_use_id"))
-                    rid = j.get("requestId")
-                    if isinstance(rid, str) and rid and not j.get("isSidechain"):
-                        pending["req:" + rid] = t  # first record of this request
-                        if len(pending) > 32: del pending[next(iter(pending))]
-                elif k == "assistant" and not j.get("isSidechain"):
-                    for p in parts:
-                        if isinstance(p, dict) and p.get("type") == "tool_use":
-                            inp = p.get("input") if isinstance(p.get("input"), dict) else {}
-                            self._tool(state, t, "start", p.get("name"), inp.get("command") or inp.get("cmd") or "", p.get("id"))
-                    u = m.get("usage")
-                    out = self._true_out(u) if isinstance(u, dict) else None
-                    if out is None or out <= 0 or not self.window_ok(t, now, start): continue
-                    mid = m.get("id") or j.get("uuid") or j.get("requestId")
-                    if not isinstance(mid, str) or not mid: continue
-                    gen = None  # generation seconds for this reply, from the same request only
-                    for o, keys in ((j, ("requestDurationMs", "durationMs")), (m, ("durationMs",))):
-                        d = self._duration_of(o, keys)
-                        if d is not None: gen = d; break
-                    if gen is None:
-                        st = self._pair_start(j, m)
-                        if st is not None and t > st: gen = t - st
-                    if gen is None and isinstance(j.get("requestId"), str) and j["requestId"]:
-                        rid = "req:" + j["requestId"]
-                        if rid in pending and t > pending[rid]: gen = t - pending[rid]
-                    if gen is not None and not .025 <= gen <= 1800: gen = None
-                    # Repeats of one message id as it streams: take max tokens, never sum or re-time.
-                    prev = state["replies"].get(mid)
-                    if prev is None or out > prev[1]: state["replies"][mid] = (t, out, gen)
-                    elif prev[2] is None and gen is not None: state["replies"][mid] = (prev[0], prev[1], gen)
+    @staticmethod
+    def _key(v):
+        return v if isinstance(v, str) and 0 < len(v) <= 512 else None
+
+    def _remember(self, state, key, t, out, duration=None, basis="reply"):
+        if not key or not self.nonneg(out): return
+        prev = state["replies"].get(key)
+        if prev:
+            if prev[1] != out:
+                # Conflicting counts for an already completed id cannot time another reply.
+                self._reset_native(state)
+            return
+        if state["replies"] and t <= next(reversed(state["replies"].values()))[0]:
+            self._reset_native(state)
+            return
+        state["replies"][key] = (t, out, duration, basis)
+
+    def _legacy_usage(self, state, p, t):
+        """A rollout may mirror each response in token_count, sometimes more than once."""
+        if state.get("modern"): return
+        info = p.get("info")
+        if not isinstance(info, dict): return
+        last, total = info.get("last_token_usage"), info.get("total_token_usage")
+        if not isinstance(total, dict): total = {}
+        count, output = total.get("total_tokens"), total.get("output_tokens")
+        if type(count) is not int or count < 0: count = None
+        if type(output) is not int or output < 0: output = None
+        prev, base = state.get("counter", (None, None))
+        if count is not None and count == prev: return
+        if output is not None and output == base and (prev is None or count is None or count > prev):
+            state["counter"] = (count, output)
+            return
+        if ((prev is not None and count is not None and count < prev) or
+                (base is not None and output is not None and output < base)):
+            self._reset_native(state)
+            base = None
+        state["counter"] = (count, output)
+        if last is not None:
+            out = self._true_out(last)
+        elif output is not None and base is not None:
+            out = output - base
+        else: return
+        duration = self._duration_of(p) or self._duration_of(info)
+        if not duration and isinstance(last, dict): duration = self._duration_of(last)
+        self._remember(state, ("legacy", count if count is not None else t), t, out, duration)
+
+    def _codex(self, state, j, t, start):
+        p = j.get("payload")
+        if not isinstance(p, dict): return
+        kind = j.get("type")
+        pt = kind if kind == "token_usage_record" else p.get("type")
+        binding = state["binding"]
+        turn = self._key(p.get("turn_id"))
+        expected = binding.get("turn")
+        if expected and turn and turn != expected: return
+        if binding.get("native") and p.get("thread_id", binding["native"]) != binding["native"]: return
+        if pt == "task_started":
+            self._reset_native(state)
+            state["turn"] = turn
+            # This is only a turn boundary. It never starts the next model response.
+            return
+        if (pt in ("turn_aborted", "context_compacted", "compacted", "retry", "error", "turn_retry")
+                or kind == "compacted" or p.get("retry") or p.get("is_retry") or p.get("compaction")):
+            self._reset_native(state)
+            return
+        if pt == "task_complete":
+            if state["open_tools"]: state["barrier"] = t
+            state["open_tools"].clear()
+            self._tool(state, t, "end", None, None)
+            return
+        if pt in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"):
+            call = self._key(p.get("call_id"))
+            if not call:
+                self._reset_native(state)
+                return
+            self._tool(state, t, "end" if pt.endswith("_output") else "start", p.get("name"),
+                       p.get("arguments") or p.get("input") or "", call)
+            return
+        if pt == "token_count":
+            if not expected: self._legacy_usage(state, p, t)
+            return
+        if pt not in ("item_completed", "token_usage_record"): return
+        thread = self._key(p.get("thread_id"))
+        if not turn or not thread: return
+        if state.get("turn") and state["turn"] != turn: return
+        if state.get("thread") and state["thread"] != thread: return
+        state["turn"], state["thread"] = turn, thread
+        if pt == "token_usage_record":
+            if not state.get("modern"):
+                state["replies"].clear()
+                state["modern"] = True
+            rid = self._key(p.get("response_id"))
+            if not rid or p.get("session_id", thread) != thread or p.get("root_turn_id", turn) != turn:
+                state["barrier"] = t
+                return
+            # usage is per response. turn_token_usage and thread_token_usage are cumulative.
+            out = self._true_out(p.get("usage"))
+            if not out:
+                state["barrier"] = t
+                return
+            self._remember(state, rid, t, out, self._duration_of(p, ("duration_ms", "durationMs")))
+            return
+        item = p.get("item")
+        if kind != "event_msg" or not isinstance(item, dict): return
+        mid, typ = self._key(item.get("id")), item.get("type")
+        if typ in ("ContextCompaction", "Compaction"):
+            self._reset_native(state)
+            return
+        a, b = p.get("started_at_ms"), p.get("completed_at_ms")
+        if not mid or type(a) is not int or type(b) is not int: return
+        if not max(start, state.get("barrier", start)) <= a / 1000 < b / 1000 <= t + .1: return
+        if typ in ("CommandExecution", "McpToolCall", "DynamicToolCall", "FileChange", "WebSearch"):
+            # Some rollouts carry execution clocks alongside (or instead of) call/result
+            # pairs. Union handles duplicates and parallel tools without double deduction.
+            state["done_tools"].append((a / 1000, b / 1000))
+            return
+        out = self.nonneg(p.get("content_token_count"))
+        if typ != "AgentMessage" or not out or item.get("status") in ("failed", "in_progress"): return
+        seen = state.setdefault("items", {})
+        if mid in seen:
+            if seen[mid] != (a, b, out): self._reset_native(state)
+            return
+        seen[mid] = (a, b, out)
+        if len(seen) > 128: del seen[next(iter(seen))]
+        reading = self._measure(out, a / 1000, b / 1000, "visible", self._gaps(state, start, t))
+        if reading: state["direct"] = reading
+
+    def _claude(self, state, j, t):
+        if j.get("isSidechain") or j.get("parent_tool_use_id"): return
+        native = state["binding"].get("native")
+        if native and j.get("sessionId", native) != native: return
+        if j.get("isApiErrorMessage") or j.get("subtype") in ("compact_boundary", "api_retry"):
+            self._reset_native(state)
+            return
+        k, m = j.get("type"), j.get("message")
+        if not isinstance(m, dict): return
+        parts = m.get("content") if isinstance(m.get("content"), list) else []
+        rid = self._key(j.get("requestId"))
+        pending = state["pending"]
+        if k == "user":
+            state.pop("claude_mid", None)
+            results = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool_result"]
+            if not results: self._reset_native(state)
+            for p in results: self._tool(state, t, "end", None, None, p.get("tool_use_id"))
+            if rid:
+                state["pending"][rid] = t
+                if len(state["pending"]) > 32: del state["pending"][next(iter(state["pending"]))]
+        elif k == "assistant":
+            mid = self._key(m.get("id")) or rid
+            prev = state["replies"].get(mid)
+            if prev and state.get("claude_mid") != mid:
+                if t <= prev[0]: return
+                # A later block can start another tool, but cannot time across the intervening result.
+                state["barrier"], prev = t, None
+            state["claude_mid"] = mid
+            for p in parts:
+                if isinstance(p, dict) and p.get("type") == "tool_use":
+                    inp = p.get("input") if isinstance(p.get("input"), dict) else {}
+                    self._tool(state, t, "start", p.get("name"), inp.get("command") or inp.get("cmd"), p.get("id"))
+            out = self._true_out(m.get("usage"))
+            if not mid or not out or ("stop_reason" in m and not m["stop_reason"]): return
+            gen = self._duration_of(j, ("requestDurationMs", "durationMs")) or self._duration_of(m, ("durationMs",))
+            if gen is None:
+                a = self._pair_start(j, m) or pending.get(rid)
+                if a is not None: gen = t - a
+            # Blocks of one reply can all carry its final count. Use the last block's
+            # timestamp once, keeping a known request start when only the first block had it.
+            if prev:
+                if t < prev[0] or out < prev[1]: return
+                if gen is None and prev[2] is not None: gen = t - prev[0] + prev[2]
+            state["replies"][mid] = (t, out, gen)
+
+    def _message_event(self, state, p, t):
+        """Anthropic message_start is the first streamed event, not the request start."""
+        if p.get("parent_tool_use_id") or p.get("session_id") != state["binding"].get("native"): return
+        if p.get("subtype") in ("compact_boundary", "api_retry") or p.get("type") == "error":
+            self._reset_native(state)
+            return
+        e = p.get("event")
+        if p.get("type") != "stream_event" or not isinstance(e, dict): return
+        mid = self._key(p.get("api_message_id"))
+        ty = e.get("type")
+        if ty == "message_start":
+            msg = e.get("message")
+            state.pop("stream", None)
+            state.pop("message", None)
+            if not mid or not isinstance(msg, dict) or msg.get("id") != mid or mid in state["replies"]: return
+            state["message"] = {"id": mid, "start": t, "count": self._true_out(msg.get("usage")) or 0, "at": t}
+            return
+        msg = state.get("message")
+        if not msg or msg["id"] != mid: return
+        if ty == "message_delta":
+            out = self._true_out(e.get("usage"))
+            state.pop("stream", None)
+            if not out or out < msg["count"] or t < msg["at"]:
+                state.pop("message", None)
+                return
+            final = isinstance(e.get("delta"), dict) and e["delta"].get("stop_reason")
+            if out > msg["count"]:
+                # Only two increasing, in-progress output counters on this message are live.
+                if not final and msg.get("delta") and msg["count"] and t - msg["at"] <= 15:
+                    state["stream"] = self._measure(out - msg["count"], msg["at"], t, "stream")
+                msg.update(count=out, at=t)
+            msg["delta"] = True
+        elif ty == "message_stop":
+            state.pop("stream", None)
+            state.pop("message", None)
+            if msg.get("delta") and t >= msg["at"]:
+                self._remember(state, mid, t, msg["count"], t - msg["start"], "decode")
+
+    def _cursor(self, state, p, t):
+        if p.get("runId") != state["binding"].get("turn") or p.get("type") != "interaction.update": return
+        u = p.get("update")
+        if not isinstance(u, dict): return
+        ty, step = u.get("type"), state.get("step")
+        if ty in ("retry", "error", "compaction", "turn-started", "step-failed"):
+            self._reset_native(state)
+            return
+        if ty == "step-started":
+            if step: self._reset_native(state)
+            sid = self._key(u.get("stepId"))
+            if sid: state["step"] = {"id": sid, "start": t}
+            return
+        if not step: return
+        if ty in ("model-call-started", "model-call-completed", "tool-call-started", "tool-call-completed"):
+            mid = self._key(u.get("modelCallId"))
+            if not mid or step.setdefault("model", mid) != mid:
+                self._reset_native(state)
+                return
+            if ty.startswith("tool-"):
+                call = self._key(u.get("callId"))
+                if not call or (ty == "tool-call-completed" and call not in state["open_tools"]):
+                    self._reset_native(state)
+                    return
+                self._tool(state, t, "start" if ty.endswith("started") else "end", None, None, call)
+                step["tools"] = True
+            elif ty == "model-call-started":
+                step["request"] = t
             else:
-                p = j.get("payload") if isinstance(j.get("payload"), dict) else {}
-                pt = p.get("type")
-                if pt == "task_started":
-                    # Codex turn clock. remember the turn's start (raw value; ISO or epoch).
-                    turn = p.get("turn_id") if isinstance(p.get("turn_id"), str) else ""
-                    raw_start = next((p.get(k) for k in ("started_at", "startedAt", "turnStartedAt", "turn_started_at", "startTime", "timestamp") if p.get(k) is not None), None)
-                    if raw_start is not None:
-                        pending["turn:" + (turn or "anon")] = raw_start
-                        state["last_turn"] = "turn:" + (turn or "anon")
-                        if len(pending) > 32: del pending[next(iter(pending))]
-                elif pt == "token_count":
-                    info = p.get("info") if isinstance(p.get("info"), dict) else {}
-                    last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
-                    total = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
-                    if not self.window_ok(t, now, start): continue
-                    # total_tokens includes input: use it only as record identity for dedup.
-                    cum_id = total.get("total_tokens")
-                    if type(cum_id) is not int or cum_id < 0: cum_id = None
-                    if cum_id is not None:
-                        prior = state.get("last_total")
-                        if prior == cum_id: continue
-                        if prior is not None and cum_id < prior:
-                            state["prev_out"] = None
-                        state["last_total"] = cum_id
-                    out_cum = total.get("output_tokens")
-                    if type(out_cum) is not int or out_cum < 0: out_cum = None
-                    # A turn's own measured clock, when this record or info carries it.
-                    gen = None
-                    for o in (p, info, last or {}, total):
-                        d = self._duration_of(o)
-                        if d is not None: gen = d; break
-                    turn = p.get("turn_id") if isinstance(p.get("turn_id"), str) else ""
-                    if gen is None:
-                        _t, st = turn_clock(turn)
-                        if st is not None and t > st: gen = t - st
-                    if gen is not None and not .025 <= gen <= 1800: gen = None
-                    if last is not None:
-                        out = self._true_out(last)
-                        if out is None or out <= 0: continue
-                        ident = ("last", j.get("ordinal"), j.get("timestamp"))
-                        if ident not in state["replies"]: state["replies"][ident] = (t, out, gen)
-                        elif gen is not None and state["replies"][ident][2] is None: state["replies"][ident] = (t, out, gen)
-                        state["prev_out"] = (cum_id, out_cum) if out_cum is not None else None
-                        continue
-                    # No last_token_usage: true delta only from successive total_token_usage.output_tokens.
-                    delta = None
-                    if out_cum is not None:
-                        prev_pair = state.get("prev_out")
-                        if isinstance(prev_pair, tuple):
-                            prev_id, prev_val = prev_pair
-                            if cum_id is None or prev_id is None or cum_id > prev_id:
-                                if out_cum > prev_val: delta = out_cum - prev_val
-                        state["prev_out"] = (cum_id, out_cum)
-                    if delta is None or delta <= 0: continue
-                    state["replies"][("tot", cum_id if cum_id is not None else t, out_cum)] = (t, delta, gen)
-                elif pt in ("function_call", "custom_tool_call"):
-                    nm = p.get("name") if isinstance(p.get("name"), str) else ""
-                    self._tool(state, t, "start", nm, p.get("arguments") or p.get("input") or "", p.get("call_id") or t)
-                elif pt in ("function_call_output", "custom_tool_call_output"):
-                    self._tool(state, t, "end", None, None, p.get("call_id"))
-                elif pt in ("task_complete", "turn_aborted"):
-                    state["open_tools"] = {}; self._tool(state, t, "end", None, None)
-        # drop old replies and keep the bounded set
-        state["replies"] = {k: v for k, v in state["replies"].items() if v[0] >= now - self.WINDOW}
-        if len(state["replies"]) > 256:
-            state["replies"] = dict(list(sorted(state["replies"].items(), key=lambda kv: kv[1][0]))[-128:])
+                usage = u.get("usage")
+                out = self.nonneg(usage.get("outputTokens")) if isinstance(usage, dict) else None
+                if not out or "end" in step:
+                    self._reset_native(state)
+                    return
+                step.update(end=t, out=out)
+        elif ty == "step-completed":
+            state.pop("step", None)
+            ms = u.get("stepDurationMs")
+            if (step["id"] != u.get("stepId") or "end" not in step or state["open_tools"]
+                    or step["end"] > t or type(ms) is not int or ms <= 0
+                    or abs(t - step["start"] - ms / 1000) > .25):
+                self._reset_native(state)
+                return
+            # A step can include several parallel tools. Only an isolated model call has a
+            # reply clock. Otherwise use consecutive completions less the verified union.
+            a, b = step.get("request", step["start"]), step["end"]
+            gen = None if step.get("tools") else b - a
+            self._remember(state, step["model"], b, step["out"], gen)
+
+    def _planner(self, state, j, t):
+        # created_at is a whole-second start. Require the immediately following step to
+        # match the planner's next action. Its start bounds generation before execution.
+        index, kind = self.nonneg(j.get("step_index")), j.get("type")
+        prev = state.pop("planner", None)
+        last = state.get("planner_step")
+        if (index is None or j.get("status") != "DONE" or not t.is_integer()
+                or (last and (index <= last[0] or t < last[1]))):
+            self._reset_native(state)
+            return
+        state["planner_step"] = (index, t)
+        if kind in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            # The pending start was discarded above. Only a matched T3 turn can keep
+            # the preceding completed measurement across a message boundary.
+            if not state["binding"].get("turn"): self._reset_native(state)
+            return
+        if prev and kind == prev[3] and index == prev[0] + 1 and 3 <= t - prev[1] <= 30:
+            self._remember(state, index, t, prev[2], t - prev[1], "recent")
+        if kind == "PLANNER_RESPONSE":
+            out = self.nonneg(j.get("output_tokens"))
+            tools = j.get("tool_calls")
+            if out and isinstance(tools, list):
+                state["planner"] = (index, t, out, "GENERIC" if tools else "PLANNER_RESPONSE")
+
+    def _native(self, kind, state, now, start):
+        binding = state["binding"]
+        for raw in self._tail(state, now):
+            try:
+                if kind in ("cursor", "claude-events"):
+                    # T3's provider log prefixes each JSON event with an ISO clock.
+                    i = raw.find(b"{", 0, 96)
+                    if i < 0: continue
+                    match = re.search(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", raw[:i])
+                    j = json.loads(raw[i:])
+                    if not isinstance(j, dict) or not match or j.get("providerSessionId") != binding.get("session"): continue
+                    if j.get("provider") != binding.get("driver") or not isinstance(j.get("event"), dict): continue
+                    t = self.ts(match[0].decode())
+                    j = j["event"].get("payload")
+                else:
+                    j = json.loads(raw)
+                    if not isinstance(j, dict): continue
+                    t = self.ts(j.get("created_at" if kind == "antigravity" else "timestamp"))
+                if not isinstance(j, dict) or t is None or not start <= t <= now + 5: continue
+                if kind == "codex": self._codex(state, j, t, start)
+                elif kind == "claude": self._claude(state, j, t)
+                elif kind == "claude-events": self._message_event(state, j, t)
+                elif kind == "cursor": self._cursor(state, j, t)
+                elif kind == "antigravity": self._planner(state, j, t)
+                if len(state["open_tools"]) > 128: self._reset_native(state)
+                if len(state["done_tools"]) > 256:
+                    state["barrier"] = max(y for _, y in state["done_tools"][:-128])
+                    del state["done_tools"][:-128]
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                self._reset_native(state)
+        floor = max(now - self.WINDOW, state.get("barrier", start))
+        recent = [(k, v) for k, v in state["replies"].items() if v[0] >= floor]
+        state["replies"] = dict(recent[-256:])
 
     def _gaps(self, state, start, now):
         """Elapsed intervals where a known blocking command or wait was open, for generation exclusion."""
@@ -2464,40 +2660,41 @@ class Instruments:
         return latest
 
     def native_speed(self, kind, path, now, start, run_key=None):
-        """Estimate over recent replies for one active native session. Missing evidence is None.
-        When run_key is given by begin()/end() (run identity, newest run start for this file), state
-        is keyed by the newest run's own start: a new run or attempt reusing the same session file
-        starts from the tail and never inherits the previous run's replies."""
-        if not path or not os.path.isfile(path): return None
-        ident, newest = (run_key or (None, None))
-        # The state key is the newest run's own start for this file: a new run (or a provider switch
-        # onto a different file) starts from the tail with no replies from the previous run.
-        key_start = newest if newest is not None else start
-        key = (kind, os.path.realpath(path), key_start)
-        start = min(start, key_start) if newest is not None else start
+        sample, reason = self._file_reading(kind, path, now, start, run_key)
+        if reason: return 0, reason
+        if sample: return max(1, int(sample[0] + .5)), None
+
+    def _file_reading(self, kind, path, now, start, run_key=None, binding=None):
+        if not path or not os.path.isfile(path): return None, None
+        ident, newest = run_key or (None, None)
+        start = max(start, newest) if newest is not None else start
+        key = (kind, os.path.realpath(path), start)
         state = self.sessions.get(key)
-        if state is None:
+        if state is None or state["run_key"] != ident:
             if len(self.sessions) >= 256: self.sessions = dict(list(self.sessions.items())[-128:])
-            state = self.sessions[key] = {"path": path, "offset": 0, "replies": {}, "tool_from": None, "wait_from": None, "test_from": None, "sampled": 0, "open_tools": {}, "done_tools": [], "pending": {}, "timed": {}, "kind": kind, "start": key_start, "run_key": ident}
+            state = self.sessions[key] = {"path": path, "offset": 0, "sampled": 0, "kind": kind,
+                                          "start": start, "run_key": ident, "binding": binding or {}}
+            self._reset_native(state)
         if now - state["sampled"] >= self.SAMPLE:
             state["sampled"] = now
             try: self._native(kind, state, now, start)
-            except (OSError, ValueError, TypeError, RecursionError): pass
-        # Any known blocking work wins: zero with the reason, even with a recent generation rate.
-        if state["wait_from"] is not None: return 0, "waiting"
-        if state["test_from"] is not None: return 0, "tests"
-        if state["tool_from"] is not None: return 0, "tool"
-        # Only replies whose generation falls in the current run (started before now, not older than
-        # WINDOW) are evidence; nothing from a previous run or a long-idle stretch is carried over.
-        reps = [v for v in state["replies"].values() if v[0] >= max(start - 5, now - self.WINDOW) and v[0] <= now + 5]
-        r = self.rate(reps, start, now, self._gaps(state, start, now))
-        return (r, None) if r is not None else None  # unknown stays omitted, never a guessed zero
+            except (OSError, ValueError, TypeError, RecursionError, OverflowError): self._reset_native(state)
+        reason = next((why for why, field in (("waiting", "wait_from"), ("tests", "test_from"), ("tool", "tool_from"))
+                       if state[field] is not None), None)
+        stream = state.get("stream")
+        if stream and not reason and 0 <= round(now * 1000) - stream[2] <= 15000: return stream, None
+        direct = state.get("direct")
+        if direct and 0 <= round(now * 1000) - direct[2] <= self.AIR_STALE_MS: return direct, reason
+        got = self._reply_sample(state["replies"].values(), max(start, state.get("barrier", start)),
+                                 now, self._gaps(state, start, now))
+        return got, reason
 
     # ---- T3 mapping and fallback
-    # Identity per active T3 thread (validated, newest deterministic record; see _identity):
+    # _current_turn verifies the active attempt and provider turn. Older schemas use _identity.
     #   self.t3_ids[thread_id] = {"provider": <projection provider>, "nativeId": <current native
     #       session id>, "sessionId": <opaque provider_session_id when the projection has one>}
-    #   self.t3_native[thread_id] = (reader_kind, path) for file-mapped readers (claude, codex only).
+    #   self.t3_native[thread_id] = (reader_kind, path) for Claude, Codex and Antigravity.
+    #   self.event_paths[thread_id] = T3 event log for Claude and Cursor, filtered by exact session.
     #   opencode and muse read their exact current nativeId from self.t3_ids via OpenCodeAir /
     #   ProviderAir (embedded below); a provider switch or new attempt replaces t3_ids and drops
     #   the old reading, and Cursor / cursor_emergent_grok never fall back to Grok.
@@ -2524,16 +2721,17 @@ class Instruments:
     # codex_2); provider_threads.provider_thread_id/provider_session_id are opaque app keys never
     # used as a file path. Readers must key by (provider, nativeId), stay bounded/incremental,
     # active-only, and never fall back to a different provider's session.
-    PROV_KINDS = {"claudeAgent": "claude", "codex": "codex"}  # providers whose native reader needs a session file path
+    PROV_KINDS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "antigravity",
+                  "cursor": "cursor", "cursor_emergent_grok": "cursor"}  # providers whose native reader needs a session file path
     WIRED = tuple(PROV_KINDS)
     WIRED_KINDS = tuple(PROV_KINDS.values())
-    KNOWN = ("claudeAgent", "codex", "opencode", "muse", "cursor", "cursor_emergent_grok", "antigravity")
+    KNOWN = WIRED + ("opencode", "muse", "grok")
     # Providers whose airspeed comes from an embedded reader class instead of a mapped session file.
     # Each sample returns (tok/s, 'decode'|'reply'|'api', ended_ms) or None; only exact current
     # native ids are passed, and each reader validates its own arguments. opencode.db is located
     # from XDG_DATA_HOME (or ~/.local/share); Muse and exact Grok records from HOME. Grok is only
     # reachable when T3 names provider "grok" exactly; a Cursor thread (provider "cursor" or
-    # "cursor_emergent_grok") is never inferred as Grok and stays without airspeed.
+    # "cursor_emergent_grok") uses only the Cursor provider events.
     AIR_PROVIDERS = ("opencode", "muse", "grok")
     AIR_STALE_MS = 120000  # a completed reply ended more than this before now is not shown
     AIR_DRIVER = {"muse": "muse", "grok": "grok"}
@@ -2579,6 +2777,88 @@ class Instruments:
     def _attempt_has_run_id(self):
         cols = self._declared("run_attempts")
         return bool(cols and "run_id" in cols)
+
+    def _turn_reading(self, th, run, node, turn_id, start, end, out):
+        """Only the completed turn's own usage qualifies. Context totals include earlier work."""
+        if not start or not end or not self.nonneg(out) or not start < end: return None
+        rows = self._t3.rows(
+            "select type,status,provider_turn_id,"
+            "case when length(cast(payload_json as blob))<=131072 then json_extract(payload_json,'$.startedAt') end,"
+            "case when length(cast(payload_json as blob))<=131072 then json_extract(payload_json,'$.completedAt') end "
+            f"from {T}turn_items where thread_id=? and run_id=? and node_id=? limit 257", th, run, node)
+        if len(rows) > 256: return None
+        gaps = []
+        for kind, status, key, raw_a, raw_b in rows:
+            if kind in ("user_message", "checkpoint", "notification"): continue
+            if key != turn_id or status != "completed": return None
+            if kind in ("assistant_message", "reasoning"): continue
+            if kind not in (
+                    "command_execution", "dynamic_tool", "web_search", "file_search", "file_change", "mcp_tool_call"):
+                return None
+            a, b = self.ts(raw_a), self.ts(raw_b)
+            if not a or not b or not start <= a <= b <= end: return None
+            gaps.append((a, b))
+        return self._measure(out, start, end, "turn", gaps)
+
+    def _current_turn(self, th):
+        """Current projections identify a turn by run_attempt_id. The attempt's reverse
+        provider_turn_id is often null. Reject ambiguous joins instead of consulting history."""
+        rows = self._t3.rows(f"""
+            select r.run_id,a.attempt_id,a.provider,a.root_node_id,
+                   json_extract(a.payload_json,'$.nativeThreadId'),pt.provider_session_id,pt.driver,
+                   p.provider_turn_id,json_extract(p.payload_json,'$.nativeTurnRef.nativeId'),
+                   p.started_at,p.completed_at,p.status,
+                   case when json_type(p.payload_json,'$.turnTokenUsage.outputTokens')='integer'
+                        then json_extract(p.payload_json,'$.turnTokenUsage.outputTokens') end
+            from {T}runs r
+            join {T}run_attempts a on a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+                and a.thread_id=r.thread_id and a.run_id=r.run_id and a.provider=r.provider
+                and a.provider_thread_id=r.provider_thread_id
+            join {T}provider_turns p on p.run_attempt_id=a.attempt_id and p.thread_id=a.thread_id
+                and p.node_id=a.root_node_id and p.provider_thread_id=a.provider_thread_id
+            join {T}provider_threads pt on pt.thread_id=a.thread_id and pt.provider=a.provider
+                and pt.provider_thread_id=a.provider_thread_id
+            where r.thread_id=? and r.status='running' and a.status in ('running','completed')
+                and a.attempt_ordinal=1 and (a.provider_turn_id is null or a.provider_turn_id=p.provider_turn_id)
+                and length(cast(p.payload_json as blob))<=131072 and length(cast(a.payload_json as blob))<=131072
+            limit 2""", th)
+        if len(rows) != 1: return None
+        run, attempt, provider, node, nid, session, driver, key, turn, raw_a, raw_b, status, out = rows[0]
+        if provider not in self.KNOWN or not self._safe_id(nid) or not self._key(turn): return None
+        if driver != ("cursor" if provider == "cursor_emergent_grok" else provider): return None
+        if status not in ("running", "completed") or not all((node, run, attempt, key)): return None
+        start = self.ts(raw_a)
+        if not start: return None
+        sample = None
+        if status == "completed":
+            end = self.ts(raw_b)
+            if not end or end <= start: return None
+            sample = self._turn_reading(th, run, node, key, start, end, out)
+        self.bindings[th] = {"run": run, "attempt": attempt, "turn": turn, "native": nid,
+                             "session": session, "driver": driver, "start": start, "fallback": sample,
+                             "completed": status == "completed"}
+        return provider, nid, session or ""
+
+    @staticmethod
+    def _event_path(th):
+        # The T3 log name uses the normalized thread id, truncated with a digest for long names.
+        stem = re.sub("[^a-z0-9_-]", "-", th.lower())
+        if len(stem) > 80: stem = stem[:80] + "-" + hashlib.sha256(th.encode()).hexdigest()[:16]
+        return os.path.join(os.path.dirname(DB), "logs", "provider", "events." + stem + ".log")
+
+    @staticmethod
+    def _planner_path(nid):
+        base = os.path.join(HOME, "userdata", "providers", "antigravity")
+        found = []
+        try:
+            with os.scandir(base) as entries:
+                for n, entry in enumerate(entries):
+                    if n >= 64: return None
+                    p = os.path.join(entry.path, "antigravity-acp", "brain", nid,
+                                     ".system_generated", "logs", "transcript.jsonl")
+                    if os.path.isfile(p): found.append(p)
+        except OSError: return None
+        return found[0] if len(found) == 1 else None
 
     def _identity(self, th):
         """Current native identity (provider, native_id, session_id) for one active T3 thread, or None.
@@ -2727,24 +3007,44 @@ class Instruments:
         are also recorded in self.t3_ids for readers not wired yet."""
         active = set(active)
         now_time = time.time()
-        self.t3_native = {k: v for k, v in self.t3_native.items() if k in active}
-        self.t3_ids = {k: v for k, v in getattr(self, "t3_ids", {}).items() if k in active}
+        self.bindings, self.event_paths = {}, {}
+        self.t3_native, self.t3_ids = {}, {}
         self.paths = {k: v for k, v in self.paths.items() if isinstance(v, tuple)}
-        self._mapping = {k: v for k, v in getattr(self, "_mapping", {}).items() if k in active}
-        if not active: self.paths = {}; self.t3_ids = {}; self._mapping = {}
-        if not self._t3: return
+        if not active or not self._t3:
+            self.paths = {}
+            return
         try:
             threads = {}
+            current = self._declared("provider_turns")
             for th in list(active)[:64]:
-                got = self._identity(th)
-                if got: threads[th] = got
-            self.t3_ids = {th: {"provider": p, "nativeId": n, "sessionId": s} for th, (p, n, s) in threads.items() if p in self.KNOWN}
-            # A provider switch or a new native session/attempt must never keep the last run's file.
-            for th in list(self.t3_native):
-                if th not in threads or self._mapping.get(th) != (threads[th][0], threads[th][1]):
-                    self.t3_native.pop(th, None)
+                try: got = self._current_turn(th) if current else self._identity(th)
+                except (sqlite3.Error, TypeError, ValueError, OverflowError): continue
+                if not got: continue
+                threads[th] = got
+                binding = self.bindings.get(th)
+                if binding and binding["session"] and binding["driver"] in ("cursor", "claudeAgent"):
+                    if got[0] in ("cursor", "cursor_emergent_grok") and binding["driver"] == "cursor":
+                        self.event_paths[th] = ("cursor", self._event_path(th))
+                    elif got[0] == "claudeAgent" and binding["driver"] == "claudeAgent":
+                        self.event_paths[th] = ("claude-events", self._event_path(th))
+            owners = {}
+            for th, (provider, nid, _) in threads.items():
+                owners.setdefault((provider, nid), []).append(th)
+            for group in owners.values():
+                if len(group) > 1:
+                    for th in group:
+                        threads.pop(th)
+                        self.bindings.pop(th, None)
+                        self.event_paths.pop(th, None)
+            self.t3_ids = {th: {"provider": p, "nativeId": n, "sessionId": s} for th, (p, n, s) in threads.items()}
+            # Cursor only has T3 events. Planner transcripts live under the configured T3 home.
+            for th, (provider, nid, _) in threads.items():
+                if provider == "antigravity":
+                    path = self._planner_path(nid)
+                    if path: self.t3_native[th] = ("antigravity", path)
+            threads = {th: row for th, row in threads.items() if row[0] in ("claudeAgent", "codex")}
             if not threads:
-                self.t3_native = {}
+                self.paths = {}
                 return
             active_ids = {(p, n) for p, n, _ in threads.values() if p in self.PROV_KINDS}
             self.paths = {k: v for k, v in self.paths.items() if k in active_ids}
@@ -2752,8 +3052,6 @@ class Instruments:
             if getattr(self, "_paths_for", None) == keys:
                 all_hit = True
                 for th, (prov, nid, sid) in threads.items():
-                    if prov not in self.PROV_KINDS:
-                        self.t3_native.pop(th, None); continue
                     nid = self._safe_id(nid)
                     hit = self.paths.get((prov, nid), (None, 0))[0] if nid else None
                     if hit and os.path.isfile(hit):
@@ -2761,12 +3059,11 @@ class Instruments:
                     else:
                         all_hit = False
                         self.t3_native.pop(th, None)
-                self._mapping = {th: (threads[th][0], threads[th][1]) for th in threads}
                 if all_hit: return
             self._paths_for = keys
-            self._mapping = {th: (threads[th][0], threads[th][1]) for th in threads}
             try:
-                raw_settings = json.load(open(os.path.join(HOME, "userdata", "settings.json")))
+                with open(os.path.join(HOME, "userdata", "settings.json")) as settings:
+                    raw_settings = json.load(settings)
                 more = raw_settings.get("providerInstances") if isinstance(raw_settings, dict) else None
             except (OSError, ValueError, AttributeError, TypeError): more = None
             if not isinstance(more, dict): more = {}
@@ -2780,7 +3077,7 @@ class Instruments:
                 home = os.path.realpath(os.path.expanduser(at))
                 if v.get("driver") == "claudeAgent" and home not in homes: homes.append(home)
                 elif v.get("driver") == "codex": x_homes.append(home)
-            for h in homes:
+            for h in (homes if any(p == "claudeAgent" for p, n in active_ids) else []):
                 for top in [os.path.join(h, "projects")] + sorted(glob.glob(os.path.expanduser("~/.claude*/projects")))[:8]:
                     c_dirs.extend(sorted(glob.iglob(os.path.join(glob.escape(top), "*")))[:200])
             c_dirs = list(dict.fromkeys(c_dirs))[:400]
@@ -2915,7 +3212,7 @@ class Instruments:
         """UTC epoch ms for a reader sample, integer, from the current clock."""
         if isinstance(ms, bool) or not isinstance(ms, (int, float)):
             return None
-        v = int(ms * 1000) if ms < 1e11 else int(ms)
+        v = round(ms * 1000) if ms < 1e11 else int(ms)
         return v if 0 < v < 4_102_444_800_000 else None
 
     def _opencode_air(self):
@@ -2955,6 +3252,10 @@ class Instruments:
         return (meta["pid"], meta["provider"], meta["nativeId"], meta["run"], int(start_ms))
 
     def airspeed(self, pid, now):
+        got = self._reader_sample(pid, now)
+        return got[:2] if got else None
+
+    def _reader_sample(self, pid, now):
         """Optional airspeed for one active reader-class job, sampled at most once per SAMPLE seconds.
 
         Uses only the job's active T3 run start (ms epoch), the mapped exact nativeId and the current
@@ -2974,7 +3275,7 @@ class Instruments:
             if not (isinstance(got, tuple) and len(got) == 3): got = None
             else:
                 rate, basis, ended = got
-                ok = (type(rate) is int and 0 <= rate <= 100000 and basis in ("decode", "reply", "api")
+                ok = (type(rate) is int and 0 < rate <= 3000 and basis in ("decode", "reply", "api")
                       and type(ended) is int and 0 < ended <= now_ms + 5000)
                 got = (rate, basis, ended) if ok else None
             self._air_sampled[key] = (now, got)
@@ -2983,24 +3284,16 @@ class Instruments:
         rate, basis, ended = val
         # Stale (>120 s before now), future or a reply ending at or before this run's start
         # (previous-run boundary: ended <= start_ms) is not shown as current speed.
-        if ended <= start_ms or ended > now_ms + 5000 or now_ms - ended > self.AIR_STALE_MS: return None
-        return rate, basis
+        if ended <= start_ms or ended > now_ms or now_ms - ended > self.AIR_STALE_MS: return None
+        return rate, basis, ended
 
     def begin(self, jobs):
         """Remember active jobs, native files and T3 run identity for this report. Nothing is sent here."""
-        self.live_sessions, self.live_t3, self.live_git, self.natives = set(), set(), set(), {}
+        self.live_sessions, self.live_git, self.natives = set(), set(), {}
+        self.events = {}
         self._session_run, self._session_latest = {}, {}
         if not hasattr(self, "live_air"): self.live_air = {}
         if not isinstance(getattr(self, "_air_sampled", None), dict): self._air_sampled = {}
-        # Previous tick's mappings: end() re-validates every reader-class entry against the current
-        # t3_ids map and run start, so stale or changed identities never produce speed when
-        # refresh_paths() has not run this tick.
-        self._air_prev = dict(self.live_air) if isinstance(self.live_air, dict) else {}
-        # A changed or removed current mapping drops the old reading and its sample immediately.
-        self._air_prev = {pid: meta for pid, meta in self._air_prev.items()
-                          if isinstance(getattr(self, "t3_ids", None), dict) and pid in self.t3_ids
-                          and self.t3_ids[pid].get("provider") == meta.get("provider")
-                          and self.t3_ids[pid].get("nativeId") == meta.get("nativeId")}
         self.live_air = {}
         # Sample cache survives across begin/end ticks; inactive or changed identities are dropped
         # after live_air is rebuilt so changed runs/sessions never reuse a reading.
@@ -3013,6 +3306,9 @@ class Instruments:
             if start is None: continue
             root = self.repo_root(j.get("_cwd"))
             self.jobmeta[j["id"]] = {"job": j, "run": run, "started": start, "asked": self.ts(run.get("asked")) or start, "root": root}
+            if run.get("status") != "running":
+                if root: self.live_git.add(root)
+                continue
             if j.get("via") in ("claude", "codex") and j.get("_native"):
                 path = j["_native"]
                 self.natives[j["id"]] = (j["via"], path)
@@ -3025,8 +3321,20 @@ class Instruments:
                 # Known providers get pause/tool reasons; only wired providers read a native file.
                 rid = j.get("_run_id") or "n" + str(run.get("n"))
                 ident = self.t3_ids.get(j["id"]) if getattr(self, "t3_ids", None) else None
+                binding = self.bindings.get(j["id"])
+                if binding and (binding["run"] != rid or binding["attempt"] != j.get("_attempt_id")): continue
+                if ident and ident.get("provider") != j.get("_provider"): continue
                 if ident: rid = (rid, ident.get("provider"), ident.get("nativeId"))
-                self.live_t3.add((j["id"], rid, start))
+                if binding:
+                    start = max(start, binding["start"])
+                    rid = (*rid, binding["attempt"], binding["turn"], binding["session"])
+                    event = self.event_paths.get(j["id"])
+                    if event:
+                        kind, path = self.events[j["id"]] = event
+                        real = os.path.realpath(path)
+                        self.live_sessions.add((kind, real, start))
+                        self._session_run[(kind, real)] = rid
+                        self._session_latest[(kind, real)] = start
                 mapped = self.t3_native.get(j["id"]) if j.get("_provider") in self.WIRED else None
                 # The mapped reader kind must be this provider's own: a stale or wrong-provider file
                 # (codex session for a claudeAgent run) is never read as this run's speed.
@@ -3051,20 +3359,6 @@ class Instruments:
                                                   "started": run.get("started"),
                                                   "asked": self.ts(run.get("asked")) or start}
             if root: self.live_git.add(root)
-        # Carry reader-class mappings for active jobs only, re-validated against the current
-        # t3_ids map (provider + exact nativeId) and the current run/start when this tick did
-        # not refresh paths; a changed run, attempt or session drops the old mapping immediately.
-        for pid, meta in self._air_prev.items():
-            if pid in self.live_air or pid not in self.jobmeta: continue
-            ident = self.t3_ids.get(pid) if isinstance(getattr(self, "t3_ids", None), dict) else None
-            j = self.jobmeta[pid]["job"]; run = self.jobmeta[pid]["run"]
-            if not ident or ident.get("provider") != j.get("_provider") or ident.get("nativeId") != meta.get("nativeId"):
-                continue
-            if meta.get("provider") != j.get("_provider"): continue
-            rid = (j.get("_run_id") or "n" + str(run.get("n")), ident.get("provider"), ident.get("nativeId"))
-            if meta.get("run") != rid or meta.get("start") != self.jobmeta[pid]["started"]: continue
-            self.live_air[pid] = {**meta, "pid": pid, "run": rid, "run_n": run.get("n"),
-                                  "started": run.get("started"), "asked": self.jobmeta[pid]["asked"]}
         # When no reader-class provider is active, drop cached samples and ProviderAir's per-id
         # offsets/misses so a stale session never carries into a later report; otherwise prune the
         # sample cache to exact active identities (job, provider, nativeId, run, start ms) in end().
@@ -3090,6 +3384,9 @@ class Instruments:
         if sent.get("ask"): return "waiting"
         crew = sent.get("crew")
         if isinstance(crew, dict) and crew.get("waiting") is not None: return "waiting"
+        if isinstance(crew, dict) and crew.get("outcome") == "running":
+            if crew.get("activity") == "test": return "tests"
+            if crew.get("activity") in ("command", "edit"): return "tool"
         members = (crew or {}).get("members") if isinstance(crew, dict) else None
         if isinstance(members, list):
             for m in members:
@@ -3106,6 +3403,19 @@ class Instruments:
             sent["airspeed"] = speed
             if speed == 0: sent["speedReason"] = reason if reason in Instruments.REASONS else "idle"
             elif basis in ("decode", "reply", "api", "recent"): sent["speedBasis"] = basis
+
+    def _publish(self, sent, sample, reason, now):
+        """Only three allowlisted sample fields cross the wire. Cache hits keep the evidence clock."""
+        if reason: self._put(sent, 0, reason)
+        if not sample or reason in ("waiting", "idle"): return
+        rate, basis, ended = sample
+        if type(rate) not in (int, float) or not 0 < rate <= 3000 or type(ended) is not int or ended <= 0: return
+        if basis not in ("stream", "decode", "visible", "reply", "recent", "turn", "api"): return
+        if basis == "stream" and reason: return
+        if not 0 <= round(now * 1000) - ended <= (15000 if basis == "stream" else self.AIR_STALE_MS): return
+        sent["airspeedSample"] = {"tps": rate, "at": ended, "basis": "turn" if basis == "api" else basis}
+        if not reason:
+            self._put(sent, max(1, int(rate + .5)), None, basis if basis in ("reply", "decode", "api") else "recent")
 
     def _run_key(self, pid, kind, path):
         """Run identity recorded by begin() for a native session file: (run discriminator, newest
@@ -3133,7 +3443,7 @@ class Instruments:
         live_meta = {}
         for pid, meta in self.live_air.items():
             jm = self.jobmeta.get(pid)
-            if not jm or jm["run"].get("status") in OVER or jm["started"] != meta.get("start"): continue
+            if not jm or jm["run"].get("status") in OVER or jm["started"] > meta.get("start"): continue
             live_meta[pid] = meta
         self.live_air = live_meta
         live_keys = {self._air_key(meta, self._air_epoch_ms(meta["start"])) for meta in self.live_air.values()}
@@ -3141,40 +3451,33 @@ class Instruments:
         if not live_keys and getattr(self, "_prov_air", None) is not None:
             self._prov_air.reset(); self._prov_air = None; self._prov_home = None
         self.skips = 0
-        for pid, (kind, path) in self.natives.items():
-            j, sent = by_id.get(pid, (None, None))
-            if not sent: continue
-            run = Work.run(j); start = self.ts(run.get("started"))
-            if start is None or run.get("status") in OVER: continue
-            ctx = self._ctx(sent)
-            if ctx: speed, reason = 0, ctx
-            else:
-                try: got = self.native_speed(kind, path, now, start, self._run_key(pid, kind, path))
-                except (OSError, ValueError, TypeError, RecursionError): got = None
-                speed, reason = got if got else (None, None)
-            self._put(sent, speed, reason)
-        for pid, rid, asked in list(self.live_t3):
-            j, sent = by_id.get(pid, (None, None))
-            if not sent: continue
-            run = Work.run(j); ctx = self._ctx(sent); basis = None
-            if ctx: speed, reason = 0, ctx
-            elif ("t3:" + pid) in self.natives and j.get("_provider") in self.WIRED:
-                kind, path = self.natives["t3:" + pid]
-                start = self.ts(run.get("started"))
-                try: got = self.native_speed(kind, path, now, start, self._run_key(pid, kind, path)) if start is not None else None
-                except (OSError, ValueError, TypeError, RecursionError): got = None
-                speed, reason = got if got else (None, None)
-                if speed: basis = "recent"
-            elif pid in self.live_air:
-                # OpenCode/Muse/exact-Grok: sampled reader returns (rate, basis); stale/future/missing -> None.
-                got = self.airspeed(pid, now)
-                if got: speed, _ = got; reason, basis = None, got[1]
-                else: speed, reason = None, None
-            elif j.get("_provider") in self.KNOWN:
-                speed, reason = None, None  # known provider without a validated native id: omit, never guess
-            else:
-                speed, reason = None, None  # no native timing: omit rather than divide a cumulative total by wall time
-            self._put(sent, speed, reason, basis)
+        for pid, (j, sent) in by_id.items():
+            meta = self.jobmeta.get(pid)
+            if not meta or meta["run"].get("status") != "running":
+                # A queued run can already have a question, even before it has a start clock.
+                if j.get("runs") and self._ctx(sent) == "waiting":
+                    run = Work.run(j)
+                    if run.get("status") in ("waiting", "queued") and not run.get("done"):
+                        self._put(sent, 0, "waiting")
+                continue
+            t3 = j.get("via") == "t3"
+            binding = self.bindings.get(pid) if t3 else None
+            reason, sample = self._ctx(sent), None
+            if reason != "waiting":
+                start = max(meta["started"], (binding or {}).get("start", 0))
+                for source in (self.events.get(pid), self.natives.get("t3:" + pid if t3 else pid)):
+                    if not source: continue
+                    kind, path = source
+                    run_key = self._run_key(pid, kind, path)
+                    if run_key[1] != start: continue
+                    got, blocked = self._file_reading(kind, path, now, start, run_key, binding)
+                    reason = reason or blocked
+                    if got and not sample: sample = got
+                if pid in self.live_air: sample = self._reader_sample(pid, now)
+                if binding and (binding["run"], binding["attempt"]) == (j.get("_run_id"), j.get("_attempt_id")):
+                    if sample and sample[1] == "stream" and binding["completed"]: sample = None
+                    if not sample and binding["start"] >= meta["started"]: sample = binding["fallback"]
+            self._publish(sent, sample, reason, now)
         for pid, (j, sent) in by_id.items():
             meta = self.jobmeta.get(pid)
             if not meta: continue
@@ -3221,7 +3524,8 @@ OC_AIR_LOCK_TIMEOUT = 0.2    # seconds; sqlite busy_timeout
 # Bounded indexed newest-step projection: typed metadata only, never data JSON text.
 _OC_AIR_STEPS_SQL = (
     "SELECT seq, id, type, data->>'$.finish', CASE WHEN json_type(data,'$.time')='object' THEN data->>'$.time.created' END, "
-    "data->>'$.time.firstToken', data->>'$.time.streamed', data->>'$.tokens.output' "
+    "data->>'$.time.firstToken', data->>'$.time.streamed', data->>'$.tokens.output', "
+    "json_type(data,'$.tokens.reasoning'),data->>'$.tokens.reasoning' "
     "FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT ?"
 )
 _OC_AIR_TOOLS_SQL = (
@@ -3311,7 +3615,7 @@ class OpenCodeAir:
         except (sqlite3.Error, OSError):
             return None
         steps = []
-        for seq, mid, mtype, finish, c_txt, f_txt, s_txt, o_txt in raw:
+        for seq, mid, mtype, finish, c_txt, f_txt, s_txt, o_txt, reason_type, reasoning in raw:
             if type(seq) is not int or not isinstance(mid, str):
                 steps.append({"seq": seq, "id": mid, "type": mtype, "finish": finish, "created": None,
                               "first": None, "streamed": None, "out": None, "ok": False})
@@ -3320,7 +3624,11 @@ class OpenCodeAir:
                 jt = con.execute(_OC_AIR_JT_SQL, (mid,)).fetchone()
             except (sqlite3.Error, OSError):
                 return None
-            steps.append(self._row(seq, mid, mtype, finish, jt, c_txt, f_txt, s_txt, o_txt))
+            step = self._row(seq, mid, mtype, finish, jt, c_txt, f_txt, s_txt, o_txt)
+            if reason_type and (reason_type != "integer" or type(reasoning) is not int or reasoning < 0):
+                step["ok"] = False
+            step["reasoning"] = reasoning
+            steps.append(step)
         return steps
 
     @classmethod
@@ -3510,7 +3818,13 @@ class OpenCodeAir:
         # Clock basis for this reading (decode preferred when valid and allowed, else reply).
         decode_span = (streamed - first) if first is not None else None
         reply_span = streamed - created
-        if self.allow_decode and decode_span is not None and OC_AIR_MIN_SPAN_MS <= decode_span <= 3600000:
+        # A hidden reasoning phase may precede firstToken. Without a streamed reasoning
+        # part its boundary cannot align the output counter. Use the full call clock.
+        hidden = st.get("reasoning") and not con.execute(
+            "SELECT 1 FROM session_part WHERE session_id=? AND message_id=? AND type='reasoning' LIMIT 1",
+            (native_id, st["id"])).fetchone()
+        if (self.allow_decode and not hidden and decode_span is not None
+                and OC_AIR_MIN_SPAN_MS <= decode_span <= 3600000 and out * 1000 <= 3000 * decode_span):
             basis, lo, span = "decode", first, decode_span
         else:
             basis, lo, span = "reply", created, reply_span
@@ -3583,7 +3897,7 @@ class OpenCodeAir:
                     if streamed - ran > OC_AIR_TOOL_SLACK_MS:
                         return None
         rate = out / (span / 1000.0)
-        if not math.isfinite(rate) or not (0 < rate <= 100000):
+        if not math.isfinite(rate) or not (0 < rate <= 3000):
             return None
         return int(rate + 0.5), basis, streamed
 
@@ -4112,8 +4426,9 @@ class ProviderAir:
             return None
         if ended - start_ms < secs * 1000 - PROV_AIR_SLACK_MS:
             return None
+        if secs < .25 or rep["out"] / secs > 3000: return None
         rate = int(rep["out"] / secs + 0.5)
-        if not 0 <= rate <= PROV_AIR_MAX_RATE:
+        if not 0 < rate <= PROV_AIR_MAX_RATE:
             return None
         return (rate, rep["kind"], ended)
 
@@ -4230,7 +4545,7 @@ class Machine:
         self.instruments._t3 = self.t3
         alljobs = self.t3jobs + [j for k in self.kept for j in self.kept[k]]
         active = {j["id"] for j in self.t3jobs if j.get("via") == "t3" and j.get("_provider") in self.instruments.KNOWN
-                  and j.get("runs") and Work.run(j).get("status") not in OVER}
+                  and j.get("runs") and Work.run(j).get("status") == "running"}
         if time.time() - self.instruments_checked > 10:
             self.instruments_checked = time.time()
             try: self.instruments.refresh_paths(active)

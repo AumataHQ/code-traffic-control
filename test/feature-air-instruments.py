@@ -64,7 +64,7 @@ def make_opencode(db, sid, created, first, streamed, out, now_ms):
     CREATE INDEX session_part_session_message_idx ON session_part(session_id, message_id, ordinal);
     """)
     con.execute("INSERT INTO session_v2 VALUES (?,?,?,?)", (sid, SECRET, created, now_ms))
-    data = {"tokens": {"output": out, "reasoning": 900, "input": 5000, "cache": 4000},
+    data = {"tokens": {"output": out, "reasoning": 0, "input": 5000, "cache": 4000},
             "time": {"created": created, "firstToken": first, "streamed": streamed, "completed": now_ms},
             "finish": "stop", "credentialID": SECRET, "content": SECRET}
     con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
@@ -134,7 +134,7 @@ class E2E(unittest.TestCase):
         env = {**os.environ, "MEISTERMOTO_T3_DB": str(self.dbpath), "HOME": str(self.home),
                "XDG_DATA_HOME": str(self.xdg)}
         with patch.dict(os.environ, env):
-            r.HOME = str(BASE / "none")
+            r.HOME = str(self.home / ".t3")
             r.DB = str(self.dbpath)
             r.TOWER = "http://127.0.0.1:1"
             t3 = self._track_t3(r.T3())
@@ -167,6 +167,8 @@ class E2E(unittest.TestCase):
         self.assertEqual(out["th-open"].get("airspeed"), 133)
         self.assertEqual(out["th-open"].get("speedBasis"), "decode")
         self.assertNotIn("speedReason", out["th-open"])
+        self.assertEqual(out["th-open"]["airspeedSample"], {"tps": 133, "basis": "decode", "at": start + 8000})
+        self.assertEqual(out["th-muse"]["airspeedSample"], {"tps": 60, "basis": "reply", "at": start + 10000})
         self.assertEqual(out["th-muse"].get("airspeed"), 60)
         self.assertEqual(out["th-muse"].get("speedBasis"), "reply")
         # all old wire fields remain
@@ -188,6 +190,38 @@ class E2E(unittest.TestCase):
         self.assertEqual((out["th-wait"].get("airspeed"), out["th-wait"].get("speedReason")), (0, "waiting"))
         self.assertNotIn("speedBasis", out["th-wait"])
         self.assertIn("ask", out["th-wait"])
+
+    def test_nonrunning_wait_requires_an_open_question_or_crew_wait_without_sampling(self):
+        start = self.now - 20000
+        for th, status in (("question", "waiting"), ("queued", "queued"), ("crew", "waiting"),
+                           ("quiet", "waiting"), ("queue", "queued"), ("finished", "completed")):
+            self.add_thread(th, "codex", "native-" + th, "run-" + th, start)
+            self.c.execute(f"update {TT}runs set status=? where thread_id=?", (status, th))
+            if status == "queued":
+                self.c.execute(f"update {TT}runs set payload_json=json_remove(payload_json,'$.startedAt') "
+                               "where thread_id=?", (th,))
+            if th in ("question", "queued", "finished"):
+                self.c.execute(f"insert into {TT}runtime_requests values(?,?,?,?,?,?)",
+                               ("req-" + th, th, "user_input", "pending", iso(start), None))
+        self.c.execute(f"insert into {TT}subagents(subagent_id,thread_id,status,child_thread_id,run_id) "
+                       "values('helper','crew','running','child','run-crew')")
+        wait = {"status": "waiting", "toolName": "t3_thread_wait", "input": {"threadId": "child"}}
+        self.c.execute(f"insert into {TT}turn_items values(?,?,?,?,?,?,?)",
+                       ("item", "crew", "dynamic_tool", json.dumps(wait), iso(self.now), "run-crew", "node"))
+        self.c.commit()
+        with patch.object(r.Instruments, "_file_reading") as files, patch.object(r.Instruments, "_reader_sample") as db:
+            out, ins, _ = self.report(self.now / 1000)
+            files.assert_not_called()
+            db.assert_not_called()
+        self.assertFalse(ins.live_sessions or ins.live_air)
+        self.assertTrue(out["crew"]["crew"]["waiting"])
+        self.assertIsNone(out["queued"]["runs"][0]["started"])
+        for th, job in out.items():
+            with self.subTest(th=th):
+                self.assertNotIn("airspeedSample", job)
+                self.assertNotIn("speedBasis", job)
+                expected = (0, "waiting") if th in ("question", "queued", "crew") else (None, None)
+                self.assertEqual((job.get("airspeed"), job.get("speedReason")), expected)
 
     def test_stale_over_120s_and_missing_data_omit_speed(self):
         start = self.now - 400000
@@ -232,33 +266,316 @@ class E2E(unittest.TestCase):
                "params": {"sessionId": "grok-exact-1", "update": {"sessionUpdate": "turn_completed", "prompt_id": "p",
                            "usage": {"outputTokens": 200, "reasoningTokens": 0, "apiDurationMs": 2000}}}}
         with p.open("a") as f: f.write(json.dumps(row) + "\n")
-        ins = r.Instruments()
-        job = {"id": "th-grok", "via": "t3", "_provider": "grok", "_run_id": "rg",
-               "runs": [{"n": 1, "status": "running", "asked": iso(start - 1000), "started": iso(start), "done": None}],
-               "_cwd": "", "_wrote": set(), "_turn_wrote": set()}
-        # The projection identity map is the only source of the native id (no extra provider in KNOWN).
-        # Direct reader-path check: Instruments.begin maps a t3_ids-validated exact nativeId for an
-        # actively running Grok thread into live_air; then Instruments.airspeed samples it.
-        ins.t3_ids = {"th-grok": {"provider": "grok", "nativeId": "grok-exact-1", "sessionId": ""}}
-        with patch.object(ins, "repo_root", return_value=None):
-            ins.begin([job])
-        # GROK is not a projection provider name in KNOWN, so the projection-e2e path keeps omit;
-        # the embedded ProviderAir exact-match path is validated via live_air.
-        ins.live_air["th-grok"] = {"provider": "grok", "nativeId": "grok-exact-1", "start": start / 1000.0,
-                                   "run": "rg", "run_n": 1, "started": iso(start), "asked": iso(start - 1000)}
-        ins0 = r.Instruments()
-        ins0.live_air["th-grok"] = {"provider": "grok", "nativeId": "grok-exact-1", "start": start / 1000.0,
-                                   "run": "rg", "run_n": 1, "started": iso(start), "asked": iso(start - 1000)}
-        with patch.object(r.time, "time", return_value=self.now / 1000.0):
-            got = ins.airspeed("th-grok", self.now / 1000.0)
-        self.assertEqual(got, (100, "api"))
-        # Missing mapping (no t3_ids entry) leaves live_air empty: speed omitted, never guessed.
-        ins.nolive = r.Instruments(); ins.nolive.t3_ids = {}
-        with patch.object(ins.nolive, "repo_root", return_value=None):
-            ins.nolive.begin([job])
-        self.assertEqual(ins.nolive.live_air, {})
-        self.assertIsNone(ins0.airspeed("th-grok", self.now / 1000.0 + 121))
-        self.assertIn("speedBasis", {"speedBasis"})
+        self.add_thread("th-grok", "grok", "grok-exact-1", "rg", start)
+        out, ins, _ = self.report(self.now / 1000)
+        self.assertEqual(ins.airspeed("th-grok", self.now / 1000), (100, "api"))
+        self.assertEqual(out["th-grok"]["speedBasis"], "api")
+        self.assertEqual(out["th-grok"]["airspeedSample"], {"tps": 100, "basis": "turn", "at": start + 12000})
+        self.assertIsNone(ins.airspeed("th-grok", self.now / 1000 + 121))
+        self.assert_private(out)
+
+    def active(self, provider="codex", *, done=False):
+        """The reverse provider_turn_id on run_attempts can be null in current projections."""
+        self.now = self.now // 1000 * 1000
+        self.start = self.now - 30000
+        self.add_thread("flight", provider, "private-native", "flight-run", self.start, "private-session")
+        self.c.executescript(f"""
+            create table {TT}provider_turns(provider_turn_id text, thread_id text, provider_thread_id text,
+                node_id text, run_attempt_id text, ordinal integer, status text, started_at text,
+                completed_at text, payload_json text);
+            create index by_attempt on {TT}provider_turns(run_attempt_id);
+            alter table {TT}turn_items add column provider_turn_id text;
+            alter table {TT}turn_items add column status text;
+            update {TT}run_attempts set provider_turn_id=null;
+        """)
+        if provider == "cursor_emergent_grok":
+            self.c.execute(f"update {TT}provider_threads set driver='cursor'")
+        payload = {"nativeTurnRef": {"nativeId": "private-turn"}, "tokenUsage": {"outputTokens": 50000},
+                   "turnTokenUsage": {"outputTokens": 180, "reasoningTokens": 50}}
+        self.c.execute(f"insert into {TT}provider_turns values(?,?,?,?,?,?,?,?,?,?)",
+                       ("projection-turn", "flight", "pt-flight", "n", "att-flight", 1,
+                        "completed" if done else "running", iso(self.start), iso(self.start + 10000) if done else None,
+                        json.dumps(payload)))
+        self.c.commit()
+        if provider == "codex":
+            home = self.home / ".codex"
+            home.mkdir()
+            self.rollout = home / "rollout.jsonl"
+            db = sqlite3.connect(home / "state_5.sqlite")
+            db.execute("create table threads(id text primary key, rollout_path text)")
+            db.execute("insert into threads values(?,?)", ("private-native", str(self.rollout)))
+            db.commit()
+            db.close()
+
+    def write(self, path, *rows, mode="a"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open(mode) as f:
+            for row in rows: f.write((row if isinstance(row, str) else json.dumps(row)) + "\n")
+
+    def event(self, sec, ty, **kw):
+        return {"timestamp": iso(self.start + sec * 1000), "type": "event_msg",
+                "payload": {"type": ty, "thread_id": "private-native", "turn_id": "private-turn", **kw}}
+
+    def visible(self, a, b, count=120, **kw):
+        return self.event(b, "item_completed", item={"type": "AgentMessage", "id": "private-mid", "content": SECRET},
+                          content_token_count=count, started_at_ms=self.start + a * 1000,
+                          completed_at_ms=self.start + b * 1000, **kw)
+
+    def usage(self, sec, rid, count, **kw):
+        return {"timestamp": iso(self.start + sec * 1000), "type": "token_usage_record",
+                "payload": {"thread_id": "private-native", "session_id": "private-native", "turn_id": "private-turn",
+                            "response_id": rid, "usage": {"output_tokens": count, "reasoning_output_tokens": 40},
+                            "turn_token_usage": {"output_tokens": 8000}, "thread_token_usage": {"output_tokens": 9000}, **kw}}
+
+    def flight(self):
+        out, _, _ = self.report(self.now / 1000)
+        self.assert_private(out)
+        self.assertNotIn("private-", json.dumps(out))
+        return out["flight"]
+
+    def test_codex_visible_after_tool_then_zero_and_original_clock(self):
+        self.active()
+        self.write(self.rollout, self.event(0, "task_started", started_at=iso(self.start)),
+                   self.event(2, "function_call", name="exec_command", arguments="sleep 14", call_id="one"),
+                   self.event(16, "function_call_output", call_id="one"), self.visible(18, 21),
+                   self.usage(21, "private-reply", 210), self.event(22, "token_count", info={
+                       "last_token_usage": {"output_tokens": 210}, "total_token_usage": {"output_tokens": 9000}}),
+                   self.event(23, "custom_tool_call", name="edit", call_id="two"))
+        ins, jobs, t3 = self.wired()
+        with patch.object(ins, "_tail", wraps=ins._tail) as reads:
+            for delay in [0, 2, 9, 11]:
+                out = self.tick(ins, self.now / 1000 + delay, jobs)["flight"]
+                self.assertEqual((out["airspeed"], out["speedReason"]), (0, "tool"))
+                self.assertNotIn("speedBasis", out)
+                self.assertEqual(out["airspeedSample"], {"at": self.start + 21000, "basis": "visible", "tps": 40})
+                self.assertNotIn("private-", json.dumps(out))
+            self.assertEqual(reads.call_count, 2)
+            self.assertEqual(next(iter(ins.sessions.values()))["offset"], self.rollout.stat().st_size)
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 112, jobs)["flight"])
+        jobs[0]["runs"][0]["status"] = "completed"
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 113, jobs)["flight"])
+        self.assertEqual(ins.sessions, {})
+
+    def test_codex_parallel_tools_do_not_shorten_the_reply(self):
+        self.active()
+        self.write(self.rollout, self.usage(1, "a", 50),
+                   self.event(3, "function_call", call_id="one", name="exec_command", arguments="ls"),
+                   self.event(12, "function_call", call_id="two", name="exec_command", arguments="ls"),
+                   self.usage(13, "b", 1000), self.event(14, "function_call_output", call_id="one"),
+                   self.event(14, "function_call_output", call_id="two"))
+        job = self.flight()
+        self.assertEqual(job["airspeedSample"], {"tps": 83, "basis": "recent", "at": self.start + 13000})
+        self.assertEqual(job["airspeed"], 83)
+        self.assertNotIn("speedReason", job)
+
+    def test_codex_per_response_consecutive_minus_tool_union_no_legacy_duplicates(self):
+        self.active()
+        self.write(self.rollout, self.event(0, "task_started", started_at=iso(self.start)),
+                   self.usage(2, "a", 60), self.usage(3, "a", 60),
+                   self.event(4, "function_call", call_id="one"), self.event(5, "function_call", call_id="two"),
+                   self.event(10, "function_call_output", call_id="one"), self.event(12, "function_call_output", call_id="two"),
+                   self.usage(14, "b", 120), self.usage(15, "b", 120),
+                   self.event(16, "token_count", info={"last_token_usage": {"output_tokens": 2500}}))
+        self.assertEqual(self.flight()["airspeedSample"], {"tps": 30, "basis": "recent", "at": self.start + 14000})
+        self.write(self.rollout, self.event(17, "context_compacted"), self.usage(19, "c", 100))
+        self.assertNotIn("airspeedSample", self.flight())
+        self.write(self.rollout, self.usage(23, "c", 120))
+        self.assertNotIn("airspeedSample", self.flight())
+
+    def test_attempt_node_provider_mismatch_ambiguity_retry_and_cache(self):
+        self.active()
+        self.write(self.rollout, self.visible(18, 21))
+        ins, jobs, t3 = self.wired()
+        self.assertEqual(self.tick(ins, self.now / 1000, jobs)["flight"]["airspeed"], 40)
+        jobs[0]["_attempt_id"] = "different"
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 1, jobs)["flight"])
+        for sql in ["update {t}provider_turns set node_id='another'", "update {t}provider_turns set thread_id='other'",
+                    "update {t}run_attempts set provider='claudeAgent'", "update {t}run_attempts set attempt_ordinal=2",
+                    "update {t}run_attempts set attempt_id='old'", "insert into {t}provider_turns select * from {t}provider_turns"]:
+            with self.subTest(sql=sql):
+                self.c.execute("savepoint wrong")
+                self.c.execute(sql.format(t=TT))
+                reader = r.Instruments()
+                reader._t3 = type("Projection", (), {"rows": lambda _, q, *args: self.c.execute(q, args).fetchall()})()
+                reader.refresh_paths({"flight"})
+                self.assertNotIn("flight", reader.t3_ids)
+                self.c.execute("rollback to wrong")
+                self.c.execute("release wrong")
+
+    def test_codex_reject_wrong_ids_missing_burst_short_overlap_future_and_rotation(self):
+        self.active()
+        for row in [self.visible(18, 21, turn_id="other"), self.visible(18, 21, thread_id="other"),
+                    self.visible(18, 21, True), self.visible(18, 19, 3001), self.visible(18, 18), self.visible(30, 32)]:
+            self.write(self.rollout, row, mode="w")
+            self.assertNotIn("airspeedSample", self.flight())
+        self.write(self.rollout, self.event(16, "function_call", call_id="one"),
+                   self.event(19, "function_call_output", call_id="one"), self.visible(18, 21), mode="w")
+        self.assertNotIn("airspeedSample", self.flight())
+        self.write(self.rollout, self.visible(28, 31), mode="w")
+        ins, jobs, _ = self.wired()
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000, jobs)["flight"])
+        self.assertEqual(self.tick(ins, self.now / 1000 + 2, jobs)["flight"]["airspeedSample"]["at"], self.now + 1000)
+        self.rollout.rename(self.rollout.with_suffix(".old"))
+        self.write(self.rollout, self.usage(29, "x", 10))
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 11, jobs)["flight"])
+
+    def test_item_only_tool_clock_and_rollout_rewrite_reset(self):
+        self.active()
+        self.write(self.rollout, self.usage(3, "a", 10), self.event(8, "item_completed",
+                   item={"type": "McpToolCall", "id": "tool"}, started_at_ms=self.start + 5000,
+                   completed_at_ms=self.start + 8000), self.usage(10, "b", 120))
+        ins, jobs, _ = self.wired()
+        self.assertEqual(self.tick(ins, self.now / 1000, jobs)["flight"]["airspeedSample"],
+                         {"tps": 30, "at": self.start + 10000, "basis": "recent"})
+        self.write(self.rollout, self.usage(20, "x", 100, ignored="x" * 2000), mode="w")
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 11, jobs)["flight"])
+        self.write(self.rollout, self.visible(21, 24), self.usage(26, "y", 100, is_retry=True))
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 22, jobs)["flight"])
+
+    def test_tool_status_on_lead_and_idle_waiting_finished_never_live(self):
+        self.active()
+        self.write(self.rollout, self.visible(18, 21))
+        ins, jobs, _ = self.wired()
+        jobs[0]["crew"] = {"activity": "test", "outcome": "running", "members": []}
+        out = self.tick(ins, self.now / 1000, jobs)["flight"]
+        self.assertEqual((out["airspeed"], out["speedReason"]), (0, "tests"))
+        self.assertEqual(out["airspeedSample"]["at"], self.start + 21000)
+        for status in ("idle", "waiting", "completed", "queued"):
+            jobs[0]["runs"][0]["status"] = status
+            self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000, jobs)["flight"])
+
+    def test_matched_turn_fallback_subtracts_blocking_union_and_refuses_unverified(self):
+        self.active(done=True)
+        for a, b in [(2, 5), (3, 6)]:
+            self.c.execute(f"insert into {TT}turn_items values(?,?,?,?,?,?,?,?,?)",
+                           (str(a), "flight", "dynamic_tool", json.dumps({"startedAt": iso(self.start + a * 1000),
+                            "completedAt": iso(self.start + b * 1000)}), iso(self.now), "flight-run", "n",
+                            "projection-turn", "completed"))
+        self.c.commit()
+        ins, jobs, _ = self.wired()
+        self.assertEqual(self.tick(ins, self.now / 1000, jobs)["flight"]["airspeedSample"],
+                         {"tps": 30, "basis": "turn", "at": self.start + 10000})
+        self.c.execute(f"update {TT}turn_items set status='running'")
+        self.c.commit()
+        ins.refresh_paths({"flight"})
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000, jobs)["flight"])
+
+    def log(self, driver, sec, payload, session="private-session"):
+        return iso(self.start + sec * 1000) + " provider " + json.dumps({
+            "provider": driver, "providerSessionId": session, "event": {"payload": payload}, "data": SECRET})
+
+    def test_claude_lifecycle_stream_expires_then_decode_and_wait(self):
+        self.active("claudeAgent")
+        path = self.dir / "logs/provider/events.flight.log"
+        def msg(sec, ty, mid="private-message", **kw):
+            return self.log("claudeAgent", sec, {"type": "stream_event", "session_id": "private-native",
+                           "api_message_id": mid, "event": {"type": ty, **kw}})
+        self.write(path, msg(23, "message_start", message={"id": "private-message", "usage": {"output_tokens": 0}}),
+                   msg(25, "message_delta", usage={"output_tokens": 30}),
+                   msg(27, "message_delta", mid="different", usage={"output_tokens": 450}),
+                   msg(28, "message_delta", usage={"output_tokens": 90}))
+        ins, jobs, _ = self.wired()
+        sample = self.tick(ins, self.now / 1000, jobs)["flight"]["airspeedSample"]
+        self.assertEqual(sample, {"tps": 20, "basis": "stream", "at": self.start + 28000})
+        self.assertNotIn("airspeedSample", self.tick(ins, self.now / 1000 + 14, jobs)["flight"])
+        self.write(path, msg(46, "message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 240}),
+                   msg(47, "message_stop"))
+        self.assertEqual(self.tick(ins, self.now / 1000 + 25, jobs)["flight"]["airspeedSample"],
+                         {"tps": 10, "basis": "decode", "at": self.start + 47000})
+        jobs[0]["ask"] = {"id": "pending"}
+        waiting = self.tick(ins, self.now / 1000 + 26, jobs)["flight"]
+        self.assertEqual((waiting.get("airspeed"), waiting.get("speedReason")), (0, "waiting"))
+        self.assertNotIn("airspeedSample", waiting)
+
+    def test_cursor_exact_model_call_and_step_match_never_times_tool_as_reply(self):
+        self.active("cursor_emergent_grok")
+        path = self.dir / "logs/provider/events.flight.log"
+        def update(sec, ty, run="private-turn", **kw):
+            return self.log("cursor", sec, {"type": "interaction.update", "runId": run, "update": {"type": ty, **kw}})
+        def model(sec, key, run="private-turn"):
+            return update(sec, "model-call-completed", run, modelCallId=key, usage={"outputTokens": 120, "reasoningTokens": 80})
+        self.write(path, update(5, "step-started", stepId="s"), model(9, "model", "elsewhere"),
+                   update(9, "step-completed", stepId="s", stepDurationMs=4000))
+        self.assertNotIn("airspeedSample", self.flight())
+        self.write(path, update(10, "step-started", stepId="s2"), model(14, "m2"),
+                   update(14, "step-completed", stepId="s2", stepDurationMs=4000))
+        self.assertEqual(self.flight()["airspeedSample"], {"tps": 30, "basis": "reply", "at": self.start + 14000})
+        self.write(path, update(15, "step-started", stepId="s3"),
+                   update(16, "tool-call-started", modelCallId="m3", callId="call"),
+                   update(25, "tool-call-completed", modelCallId="m3", callId="call"), model(26, "m3"),
+                   update(26, "step-completed", stepId="s3", stepDurationMs=11000))
+        self.assertEqual(self.flight()["airspeedSample"], {"tps": 30, "basis": "reply", "at": self.start + 14000})
+        self.write(path, update(27, "step-started", stepId="s4"), model(29, "m4"),
+                   update(29, "step-completed", stepId="bad", stepDurationMs=2000))
+        self.assertNotIn("airspeedSample", self.flight())
+
+    def test_cursor_two_steps_deduct_only_linked_tool_intervals(self):
+        self.active("cursor")
+        rows = []
+        for start, end, key in [(1, 6, "first"), (6, 14, "second")]:
+            for sec, kind, details in [
+                    (start, "step-started", {"stepId": key}),
+                    (start + 1, "tool-call-started", {"callId": key, "modelCallId": key}),
+                    (start + 4, "tool-call-completed", {"callId": key, "modelCallId": key}),
+                    (end, "model-call-completed", {"modelCallId": key, "usage": {"outputTokens": 100}}),
+                    (end, "step-completed", {"stepId": key, "stepDurationMs": (end - start) * 1000})]:
+                rows.append(self.log("cursor", sec, {"type": "interaction.update", "runId": "private-turn",
+                                                     "update": {"type": kind, **details}}))
+        path = self.dir / "logs/provider/events.flight.log"
+        self.write(path, *rows)
+        self.assertEqual(self.flight()["airspeedSample"], {"tps": 20, "at": self.start + 14000, "basis": "recent"})
+        self.write(path, *(row.replace("private-session", "other") for row in rows), mode="w")
+        self.assertNotIn("airspeedSample", self.flight())
+
+    def test_antigravity_coarse_planner_boundaries_and_ambiguous_homes(self):
+        self.active("antigravity")
+        base = self.home / ".t3/userdata/providers/antigravity"
+        tail = "antigravity-acp/brain/private-native/.system_generated/logs/transcript.jsonl"
+        path = base / "profile" / tail
+        planner = {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "output_tokens": 150,
+                   "created_at": iso(self.start + 4000), "tool_calls": [{"name": SECRET}]}
+        boundary = {"step_index": 11, "type": "GENERIC", "status": "DONE", "created_at": iso(self.start + 9000)}
+        for bad in [dict(boundary, step_index=12), dict(boundary, status="ERROR"),
+                    dict(boundary, created_at=iso(self.start + 5000)), dict(boundary, type="USER_INPUT")]:
+            self.write(path, planner, bad, mode="w")
+            self.assertNotIn("airspeedSample", self.flight())
+        self.write(path, planner, boundary, mode="w")
+        self.assertEqual(self.flight()["airspeedSample"], {"tps": 30, "at": self.start + 9000, "basis": "recent"})
+        self.write(base / "another" / tail, planner, boundary)
+        self.assertNotIn("airspeedSample", self.flight())
+
+    def test_antigravity_messages_break_pending_clock_but_keep_completed_sample(self):
+        self.active("antigravity")
+        path = (self.home / ".t3/userdata/providers/antigravity/profile/antigravity-acp/brain"
+                / "private-native/.system_generated/logs/transcript.jsonl")
+        def step(index, kind, sec, **extra):
+            return {"step_index": index, "type": kind, "status": "DONE",
+                    "created_at": iso(self.start + int(sec * 1000)), **extra}
+        planner = step(1, "PLANNER_RESPONSE", 5, output_tokens=150, tool_calls=[{}])
+        pair = [planner, step(2, "GENERIC", 10)]
+        pending = step(3, "PLANNER_RESPONSE", 15, output_tokens=500, tool_calls=[{}])
+        expected = {"tps": 30, "at": self.start + 10000, "basis": "recent"}
+        now = self.now / 1000
+        for kind in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            with self.subTest(boundary=kind):
+                self.write(path, *pair, pending, mode="w")
+                ins, jobs, _ = self.wired()
+                self.assertEqual(self.tick(ins, now, jobs)["flight"]["airspeedSample"], expected)
+                self.write(path, step(4, kind, 31))
+                jobs[0]["crew"] = {"activity": "command", "outcome": "running"}
+                job = self.tick(ins, now + 11, jobs)["flight"]
+                self.assertEqual((job.get("airspeed"), job.get("speedReason")), (0, "tool"))
+                self.assertEqual(job.get("airspeedSample"), expected)
+                jobs[0].pop("crew")
+                self.write(path, step(5, "GENERIC", 42))
+                self.assertEqual(self.tick(ins, now + 100, jobs)["flight"]["airspeedSample"], expected)
+                self.assertNotIn("airspeedSample", self.tick(ins, now + 101, jobs)["flight"])
+                self.write(path, pending, step(4, kind, 18), step(5, "GENERIC", 20), mode="w")
+                self.assertNotIn("airspeedSample", self.flight())
+        for invalid in (step(3, "USER_INPUT", 14, status="ERROR"), step(3, "SYSTEM_MESSAGE", 14.5),
+                        step(2, "USER_INPUT", 14)):
+            self.write(path, *pair, invalid, mode="w")
+            self.assertNotIn("airspeedSample", self.flight())
 
     def tick(self, ins, now_s, jobs=None, t3=None):
         """One real work.add(begin+end) tick using the same Instruments across reports."""
@@ -279,7 +596,7 @@ class E2E(unittest.TestCase):
 
     def t3report(self):
         """Current synthetic T3 report (re-run so refreshed run rows and t3_ids are visible)."""
-        r.HOME = str(BASE / "none"); r.DB = str(self.dbpath); r.TOWER = "http://127.0.0.1:1"
+        r.HOME = str(self.home / ".t3"); r.DB = str(self.dbpath); r.TOWER = "http://127.0.0.1:1"
         r.T3BIN = ""
         t3 = self._track_t3(r.T3())
         jobs = t3.report()["jobs"]

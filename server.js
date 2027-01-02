@@ -358,6 +358,19 @@ const cleanup = cfg.cleanup === true ? cleanupQueue(db, {reports, machines, prs,
 // the other standalone source were read fresh in the same report.
 const CANT_VIA = {Claude: 'claude', 'Claude Code': 'claude', Codex: 'codex'};
 const cantStale = (f, m) => !!m?.cant?.some(c => CANT_VIA[c] === f.via);
+// A viewer may connect between refreshes, after a cached sample has expired.
+function snapshot() {
+  const now = Date.now(), flights = [...sent.values()].map(j => {
+    const f = JSON.parse(j);
+    if (!f.airspeedSample) return f;
+    const m = machines[place.get(f.id)?.machine];
+    // Replace the cached readings together so an omitted field cannot survive.
+    const {airspeedSample, airspeed, speedBasis, speedReason, linesChanged, ...flight} = f;
+    if (!m?.ok || now - m.heard > QUIET || cantStale(f, m)) return flight;
+    return Object.assign(flight, cleanReadings(f, now));
+  });
+  return {now, flights, clashes: hot, crew, briefing: brief.snapshot(), ...status()};
+}
 function look() {
   const now = Date.now(), reported = flights(reports, prs, now), all = reported.filter(f => shown(f, now));
   const up = all.filter(f => !['land', 'stop'].includes(state(f)[1])), busy = [...new Set(up.map(f => f.p))], next = new Map(), change = [];
@@ -401,7 +414,7 @@ function look() {
       ph: f.ph, c: color(f.p, busy),
       ...eta(f, now),
       luggage: bags.get(f),
-      ...(stale || m && !m.ok || cantStale(f, m) ? {} : cleanReadings(f)),
+      ...(stale || m && !m.ok || cantStale(f, m) ? {} : cleanReadings(f, now)),
       stale
     };
     const j = JSON.stringify(o); next.set(f.id, j);
@@ -466,7 +479,7 @@ export const clean = (r, readings, now) => ({
     subagent: j.subagent === true,
     helpers: Number.isFinite(j.helpers) ? Math.min(Math.max(Math.trunc(j.helpers), 0), 500) : 0,
     crew: cleanCrew(j.crew),
-    ...cleanReadings(j),
+    ...cleanReadings(j, now),
     work: (j.work || []).slice(0, 8).map(w => ({...labor(w), ...(w.historical === true ? {historical: true} : {}), ...evidence(w.luggage, t3Job(j))})),
     local: cleanLocal(j.local, j.runs),
     ask: j.ask ? question(j.ask) : null,
@@ -720,10 +733,10 @@ function handle(req, res) {
   if (url === '/icon.png') { res.writeHead(200, {'content-type': 'image/png', 'x-content-type-options': 'nosniff'}); return res.end(fs.readFileSync(DIR + '/web/icon.png')); }
   if (url === '/live') {
     res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no'});
-    res.write(`retry: 2000\ndata: ${JSON.stringify({now: Date.now(), all: true, v: version, may: !!device(plain(req.socket.remoteAddress)), clashes: hot, crew, briefing: brief.snapshot(), flights: [...sent.values()].map(j => JSON.parse(j)), ...status()})}\n\n`);
+    res.write(`retry: 2000\ndata: ${JSON.stringify({all: true, v: version, may: !!device(plain(req.socket.remoteAddress)), ...snapshot()})}\n\n`);
     eyes.add(res); const beat = setInterval(() => res.write(`data: ${JSON.stringify({now: Date.now(), ...status()})}\n\n`), 10e3); return req.on('close', () => { clearInterval(beat); eyes.delete(res); });
   }
-  if (url === '/state') return reply(res, 200, 'application/json', JSON.stringify({now: Date.now(), clashes: hot, crew, briefing: brief.snapshot(), flights: [...sent.values()].map(j => JSON.parse(j)), ...status()}));
+  if (url === '/state') return reply(res, 200, 'application/json', JSON.stringify(snapshot()));
   reply(res, 404, 'text/plain', 'Not here.');
 }
 const listen = a => { const s = http.createServer(handle); s.on('error', e => { console.error(`${a}:${PORT}`, e.code); if (e.code === 'EADDRINUSE' && a === '127.0.0.1') process.exit(1); setTimeout(() => s.listen(PORT, a), 5000); }); s.listen(PORT, a, () => console.log(`tower on http://${a}:${s.address().port}`)); };
