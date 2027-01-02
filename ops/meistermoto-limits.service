@@ -1,0 +1,14 @@
+# PATH is fixed so bare t3 resolves from ~/.local/bin. Output is discarded; exit status is the result.
+[Unit]
+Description=Refresh cached quota bars for MeisterMoto
+Documentation=file://%h/meistermoto/docs/usage-limits.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I %h/meistermoto/usage-limits.py
+TimeoutStartSec=45s
+Nice=10
+UMask=0077
+StandardOutput=null
+StandardError=null

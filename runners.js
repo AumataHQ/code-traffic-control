@@ -1,8 +1,22 @@
 // Reads GitHub's runners, workflow runs and jobs. Every request is a GET: this file has no way to write to GitHub.
 // An answer that hasn't changed costs nothing: GitHub is told which copy we have, and only says "same".
 import {execFile} from 'node:child_process'; import fs from 'node:fs'; import {slot, job} from './terminal.js';
+import {oid} from './after.js';
 const SEC = 1e3, MIN = 60 * SEC, HOUR = 60 * MIN, DAY = 24 * HOUR, HOME = 'https://api.github.com';
 const word = () => new Promise((ok, no) => execFile('gh', ['auth', 'token'], {timeout: 15e3}, (e, out) => (out?.trim() ? ok(out.trim()) : no(new Error('gh isn’t signed in')))));
+
+// The list is scoped to one repository. Reject conflicting identities in the response, including fork heads.
+const project = r => r === undefined ? undefined : typeof r?.full_name === 'string' ? r.full_name.toLowerCase() : null;
+const stamp = (s, ms) => {
+  if (!Number.isFinite(ms)) return false;
+  const iso = new Date(ms).toISOString();
+  return s === iso || s === iso.replace('.000Z', 'Z');
+};
+const exact = (x, repo, made, at, now) => Number.isSafeInteger(x.id) && x.id > 0 && oid(x.head_sha) &&
+  /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/.test(repo) && (x.repo === undefined || x.repo === repo) && (x.headRepo === undefined || x.headRepo === repo) &&
+  typeof x.head_branch === 'string' && /^\S{1,200}$/.test(x.head_branch) &&
+  typeof x.event === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(x.event) &&
+  made >= now - DAY && made <= at && at <= now && stamp(x.created_at, made) && stamp(x.updated_at, at);
 
 // base: only for the tests, and then only on this computer, so a real key can't end up anywhere else
 export function reader({org, keyFile, base, runs, saw, jobs, crew, wake, log = () => {}}) {
@@ -21,7 +35,9 @@ export function reader({org, keyFile, base, runs, saw, jobs, crew, wake, log = (
   }
   async function all(url, pick, own, keep) { const out = []; for (let p = 1; p <= 10; p++) { const l = (await get(`${url}${url.includes('?') ? '&' : '?'}per_page=100${p > 1 ? '&page=' + p : ''}`, own, pick, keep)).body; out.push(...l); if (l.length < 100) break; } return out; }
   // only the parts that are used are kept, because a day of these is a lot
-  const RUN = b => (b.workflow_runs || []).map(({id, name, display_title, event, status, conclusion, head_branch, head_sha, created_at, updated_at, pull_requests}) => ({id, name, display_title, event, status, conclusion, head_branch, head_sha, created_at, updated_at, pull_requests: (pull_requests || []).map(p => ({number: p.number}))}));
+  const RUN = b => (b.workflow_runs || []).map(({id, name, display_title, event, status, conclusion, head_branch, head_sha, created_at, updated_at, pull_requests, repository, head_repository, run_attempt}) => ({
+    id, name, display_title, event, status, conclusion, head_branch, head_sha, created_at, updated_at, pull_requests: (pull_requests || []).map(p => ({number: p.number})),
+    repo: project(repository), headRepo: project(head_repository), reran: Number.isSafeInteger(run_attempt) && run_attempt > 1}));
   const JOB = b => (b.jobs || []).map(({steps, ...j}) => j), REPO = b => b.map(r => ({full_name: r.full_name, pushed_at: r.pushed_at, off: r.archived || r.disabled, owner: r.owner?.login}));
   const each = async (l, n, f) => { const q = [...l]; await Promise.all([...Array(Math.min(n, q.length))].map(async () => { while (q.length) await f(q.shift()); })); };
 
@@ -51,9 +67,15 @@ export function reader({org, keyFile, base, runs, saw, jobs, crew, wake, log = (
     // after a start, or a long gap, everything since the day before. After that the newest are enough.
     let l; try { l = first || now - r.read > HOUR ? await all(`${u}?created=${encodeURIComponent('>=' + new Date(now - DAY).toISOString().slice(0, 19) + 'Z')}`, RUN, null, false) : (await get(`${u}?per_page=30`, null, RUN)).body; } catch (e) { if (![403, 404].includes(e.code) || status.left === 0) throw e; l = []; }
     r.read = now;
+    // A run can appear twice as the pages move. Don't attribute cached jobs from either copy.
+    const unique = new Map();
+    for (const x of l) unique.set(x.id, unique.has(x.id) ? null : x);
     for (const x of l) {
       const made = Date.parse(x.created_at), at = Date.parse(x.updated_at); r.ran = Math.max(r.ran, made); if (now - Math.max(made, at) > DAY && x.status === 'completed' || now - made > 2 * DAY && x.status !== 'completed') continue;
-      if (x.status === 'completed' && (x.conclusion === 'skipped' || runs.done(x.id) === x.updated_at)) { open.delete(x.id); continue; }
+      if (x.status === 'completed' && (x.conclusion === 'skipped' || runs.done(x.id) === x.updated_at)) {
+        if (x.conclusion !== 'skipped' && unique.get(x.id) === x && exact(x, r.id, made, at, now)) runs.cached?.(r.id, x, made, at);
+        open.delete(x.id); continue;
+      }
       const o = open.get(x.id); open.set(x.id, {repo: r.id, run: x, read: o?.read || 0, tag: o?.tag, line: o?.line ?? true, none: o?.none, soon: o?.soon});
     }
   }
@@ -83,6 +105,6 @@ export function reader({org, keyFile, base, runs, saw, jobs, crew, wake, log = (
     finally { going = false; for (const [k, c] of copies) if (Date.now() - c.at > HOUR) copies.delete(k); wake(); }
   }
   // runs that are waiting without a single job. `held` is one that waits for another run or a person, not for GitHub
-  const bare = () => [...open.values()].filter(o => o.none && o.run.status !== 'completed').map(o => { const j = job({}, o.run, o.repo); return {run: o.run.id, repo: o.repo, flow: j.flow, branch: j.branch, pr: j.pr, sha: j.sha, held: ['pending', 'waiting'].includes(o.run.status), created: Date.parse(o.run.created_at), u: `https://github.com/${o.repo}/actions/runs/${o.run.id}`}; });
+  const bare = () => [...open.values()].filter(o => o.none && o.run.status !== 'completed').map(o => { const j = job({}, o.run, o.repo); return {run: o.run.id, repo: o.repo, flow: j.flow, branch: j.branch, pr: j.pr, sha: j.sha, event: j.event, runCreated: j.runCreated, held: ['pending', 'waiting'].includes(o.run.status), created: j.runCreated, u: `https://github.com/${o.repo}/actions/runs/${o.run.id}`}; });
   const beat = base ? 400 : 5 * SEC; return {status, nudge, bare, start() { round(); setInterval(round, beat).unref(); }, round};
 }

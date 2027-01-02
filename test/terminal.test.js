@@ -1,4 +1,4 @@
-import {test} from 'node:test'; import assert from 'node:assert/strict'; import {slot, pull, job, plane, middle, slow, limit, stand, bound, day, stood, yard, kind, number, sign, HOSTED} from '../terminal.js';
+import {test} from 'node:test'; import assert from 'node:assert/strict'; import {slot, pull, job, plane, middle, slow, limit, stand, bound, day, stood, yard, kind, number, sign, HOSTED} from '../terminal.js'; import {read, fresh, holder} from '../held.js';
 const MIN = 6e4, HOUR = 60 * MIN, NOW = Date.parse('2026-12-31T17:30:00Z'), iso = m => new Date(NOW - m * MIN).toISOString();
 const S = (id, o = {}) => ({id, grp: 'Big', labels: ['big'], name: id + '-aaaaaa', busy: false, first: NOW - 9 * HOUR, last: NOW, off: null, free: null, ...o});
 let n = 0; const J = (o = {}) => ({id: ++n, repo: 'x/shop', run: 1, name: 'test', flow: 'CI', branch: 'fix', pr: null, labels: ['big'], grp: 'Big', runner: 'r-0-aaaaaa', created: NOW - 10 * MIN, started: NOW - 9 * MIN, ended: NOW - 5 * MIN, status: 'completed', how: 'success', held: 0, u: null, ...o});
@@ -53,6 +53,13 @@ test('a group that grows during the day is measured against the gates it had', (
   const big = i => S('r-' + i, {first: NOW - 9 * HOUR + i * 1000}), late = i => S('r-' + i, {first: NOW - 30 * MIN}), four = [0, 1, 2, 3], l = four.map(i => J({runner: `r-${i}-aaaaaa`, created: NOW - 3 * HOUR, started: NOW - 3 * HOUR, ended: NOW - 2 * HOUR}));
   const was = day(l, stood(four.map(big), l, NOW), NOW), is = day(l, stood([...four.map(big), ...[4, 5, 6, 7].map(late)], l, NOW), NOW); assert.equal(was.full, HOUR); assert.equal(is.full, HOUR, 'four more gates later don’t change that all four were busy'); assert.equal(was.varied, undefined); assert.equal(is.varied, true); assert.equal(is.hours[21].busy, was.hours[21].busy); assert.ok(is.busy < was.busy && is.busy > was.busy * .9);
   assert.deepEqual(stood([big(0), late(4)], [J({runner: 'r-4-bbbbbb', started: NOW - 50 * MIN})], NOW)[1], [NOW - 50 * MIN, Infinity], 'a job it did earlier says it was there'); assert.equal(stood([big(0), {...big(1), off: NOW - HOUR}], [], NOW)[1][1], NOW - HOUR); assert.equal(day(l, [[-Infinity, NOW - 150 * MIN]], NOW).full, 30 * MIN, 'and one that left can’t be busy');
+});
+test('only a fresh, whole answer says a gate is held, and only one that’s away', () => {
+  const at = Math.floor(NOW / 1000), l = x => read('[runners]\nPR_CAPACITY ' + x + '\n'); assert.deepEqual(l(`slots=8 held=04,07 at=${at}`), {held: ['04', '07'], at: at * 1000}); assert.deepEqual(l(`slots=8 held=none at=${at}`).held, []);
+  for (const x of ['unavailable', `slots=8 held= at=${at}`, `slots=8 held=09 at=${at}`, 'slots=8 held=04', `slots=8 held=04 at=${at} more`]) assert.equal(l(x), null, x); assert.equal(read(''), null); assert.equal(read(`PR_CAPACITY slots=8 held=01 at=${at}\nPR_CAPACITY unavailable`), null);
+  const r = {held: ['04'], at: NOW}; assert.ok(fresh(r, NOW + 120e3)); assert.ok(!fresh(r, NOW + 121e3)); assert.ok(!fresh(r, NOW - 60e3), 'a clock that’s far ahead'); assert.ok(!fresh(null, NOW)); assert.throws(() => holder({host: '-oProxyCommand=x', ask: 'runners', runner: 'r-'}, {}));
+  const away = {off: NOW - 9 * MIN, last: NOW - 9 * MIN}, y = yard({slots: [S('r-0'), S('r-1', away), S('r-2', away), S('r-3', {off: NOW - MIN})], jobs: [], past: new Map(), at: NOW, now: NOW, held: new Set(['r-0', 'r-1', 'r-3'])});
+  assert.deepEqual(y.crews[0].stands.map(s => s.state), ['free', 'held', 'gone', 'held']); assert.deepEqual(y.care.map(c => c.stand), ['r-2']);
 });
 test('what needs attention is named once', () => {
   const long = live({started: NOW - 50 * MIN}), past = new Map([[kind(long), Array(9).fill(4 * MIN)]]), slots = [S('r-0', {busy: true}), S('r-1', {off: NOW - 9 * MIN, last: NOW - 9 * MIN}), S('once', {off: NOW - 9 * MIN, first: NOW - 12 * MIN, last: NOW - 9 * MIN})];

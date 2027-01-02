@@ -20,6 +20,37 @@ const door = http.createServer((q, r) => { const u = http.request({port: P, host
   ok('a failure is kept, and it can be tried again', !(await studio(all, [{id: got[0].id, ok: false, error: 'It was busy'}])).answers.length && await code(yes) === 200);
   await stop(s); s = await start(P, 'n'); await wait(300); const g2 = (await studio(all)).answers; ok('a restart loses nothing', g2.length === 1 && g2[0].id !== got[0].id);
   await stop(s); { const db = new DatabaseSync(D + '/n/tower.db'); db.exec(`update answer set at=at-${11 * 6e4}`); ok('each answer is on record with its device', db.prepare('select count(*) n from answer where device=? and said=?').get('phone', 'Runway 2').n === 2); db.close(); } s = await start(P, 'n'); await studio(all); await wait(500); ok('one that nobody picked up runs out', !(await studio(all)).answers.length);
+  // a reporter whose question IDs change form: one validated tagged transition only
+  const briefSeq = async job => (await call('127.0.0.1', 'GET', '/state'))[1].briefing.active.find(x => x.f === job)?.seq;
+  const A7 = J(7, {ask: Q('old7', [run])});
+  const A7n = {...J(7, {ask: {...Q('v2.new7', [run]), since: A7.ask.since}}), runs: A7.runs};
+  await studio([...all, A7]); await wait(600);
+  const seq7 = await briefSeq('t7@1');
+  ok('an answer queues under the ID the tower last saw', (await phone({flight: 't7@1', ask: 'old7', answers: [{pick: [0]}]}))[0] === 200);
+  const bridged = (await studio([...all, A7n])).answers.find(a => a.job === 't7');
+  await wait(600);
+  ok('the same answer arrives addressed to the new ID, once', bridged?.ask === 'v2.new7' && (await phone({flight: 't7@1', ask: 'v2.new7', answers: [{pick: [1]}]}))[1].error === 'It already has an answer.');
+  ok('its briefing item keeps the sequence it had before the transition', seq7 !== undefined && await briefSeq('t7@1') === seq7, String(seq7));
+  await stop(s); s = await start(P, 'n'); await wait(300); await studio([...all, A7n]); await wait(600);
+  ok('the alias and its briefing item survive a restart', await briefSeq('t7@1') === seq7 && (await studio([...all, A7n])).answers.some(a => a.id === bridged.id));
+  await studio([...all, {...A7n, ask: null}], [{id: bridged.id, ok: true}]);
+  const A9 = J(9, {ask: Q('old9', [run])}), A9n = {...A9, ask: {...A9.ask, id: 'v2.new9'}};
+  await studio([...all, A9]); await wait(600);
+  ok('a pre-upgrade answer queues', (await phone({flight: 't9@1', ask: 'old9', answers: [{pick: [0]}]}))[0] === 200);
+  const delivered = (await studio([...all, A9])).answers.find(a => a.job === 't9');
+  await studio([...all, A9], [{id: delivered.id, ok: true}]); await studio([...all, A9n]); await wait(600);
+  ok('an already delivered answer cannot be sent again after upgrade', (await phone({flight: 't9@1', ask: 'v2.new9', answers: [{pick: [1]}]}))[1].error === 'It already has an answer.');
+  // a different question on the same job and run, same wording at a different time, gets nothing stale
+  const A8 = J(8, {ask: Q('old8', [run])});
+  const A8n = {...J(8, {ask: {...Q('v2.new8', [run]), since: new Date(Date.parse(A8.ask.since) + 60000).toISOString()}}), runs: A8.runs};
+  await studio([...all, A8]); await wait(600);
+  ok('an answer queues for the first of two lookalike questions', (await phone({flight: 't8@1', ask: 'old8', answers: [{pick: [0]}]}))[0] === 200);
+  const stale = (await studio([...all, A8n])).answers.find(a => a.job === 't8');
+  ok('a stale answer is never transferred to the next question', stale?.ask === 'old8', stale?.ask);
+  await wait(600);
+  ok('the next question can still be answered itself', (await phone({flight: 't8@1', ask: 'v2.new8', answers: [{pick: [1]}]}))[0] === 200);
+  const fresh8 = (await studio([...all, A8n])).answers.filter(a => a.job === 't8');
+  await studio([...all, {...A8n, ask: null}], fresh8.map(a => ({id: a.id, ok: true})));
   // the page
   const b = await chromium.launch({executablePath: exe}), open = async (w, h, port = V, o = {}) => { const p = await (await b.newContext({viewport: {width: w, height: h}, reducedMotion: 'reduce', ...o})).newPage(); p.setDefaultTimeout(4000); p.logs = []; p.on('pageerror', e => p.logs.push(e.message)); await p.goto(`http://127.0.0.1:${port}/`); await wait(700); return p; }, T = (p, q) => p.textContent(q), SHOTS = process.env.SHOTS || D;
   let p = await open(1440, 900); const c1 = p.locator('.ask', {hasText: 'Which runway?'}).first(), c2 = p.locator('.ask', {hasText: 'Lights?'});

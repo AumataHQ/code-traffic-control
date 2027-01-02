@@ -1,0 +1,12 @@
+# Fires on the minute. Oneshot service prevents overlap; nothing is replayed after downtime.
+[Unit]
+Description=Refresh cached quota bars every minute
+Documentation=file://%h/meistermoto/docs/usage-limits.md
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Unit=meistermoto-limits.service
+
+[Install]
+WantedBy=timers.target

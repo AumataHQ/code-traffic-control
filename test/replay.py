@@ -6,7 +6,7 @@ runs = t.rows("select r.started_at, r.completed_at from (select thread_id, json_
 js = """import {flights,state} from '%s/../flights.js';let s='';for await(const c of process.stdin)s+=c;const {jobs,at}=JSON.parse(s);
 console.log(JSON.stringify(at.map(T=>{const now=Date.parse(T);const j=jobs.map(j=>({...j,prs:[],runs:j.runs.filter(r=>r.started&&r.started<=T).map(r=>r.done&&r.done<=T?r:{...r,done:null,status:'running'})})).filter(j=>j.runs.length);return flights({m:{jobs:j}},new Map(),now).filter(f=>state(f)[1]==='air').length})))""" % os.path.dirname(os.path.abspath(__file__))
 random.seed(4); pts = sorted({a for a, b in runs if a}); at = random.sample(pts, min(400, len(pts)))
-got = json.loads(subprocess.run(["node", "--input-type=module", "-e", js], input=json.dumps({"jobs": jobs, "at": at}), capture_output=True, text=True, check=True).stdout)
+got = json.loads(subprocess.run(["node", "--input-type=module", "-e", js], input=json.dumps({"jobs": [{"id": j["id"], "runs": j["runs"]} for j in jobs], "at": at}), capture_output=True, text=True, check=True).stdout)
 want = [sum(1 for a, b in runs if a and a <= T and not (b and b <= T)) for T in at]
 bad = [(T, g, w) for T, g, w in zip(at, got, want) if g != w]
 print(f"{len(at)} moments, up to {max(want)} at once, {len(bad)} mismatches", bad[:5]); sys.exit(bool(bad))

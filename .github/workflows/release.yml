@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# No third-party actions are used and repository code is never checked out or executed.
+# All verification reads repository files and workflow metadata through the GitHub API
+# in a read-only job before the minimal write-scoped publish job creates the release.
+jobs:
+  verify:
+    name: Verify release tag and CI quality gate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify stable semver tag, package version, main commit, and CI Quality gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # 1. Enforce strict stable semver tag (no prerelease or build metadata)
+          if [[ ! "$TAG_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$TAG_NAME' is not a stable semver tag (expected vMAJOR.MINOR.PATCH)."
+            exit 1
+          fi
+          EXPECTED_VERSION="${TAG_NAME#v}"
+
+          # 2. Enforce exact 40-char commit SHA and verify it resolves to a commit on main
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Commit SHA '$TARGET_SHA' is not a valid 40-character hex SHA."
+            exit 1
+          fi
+
+          RESOLVED_SHA="$(gh api "repos/${REPO}/commits/${TARGET_SHA}" --jq '.sha')"
+          if [[ "$RESOLVED_SHA" != "$TARGET_SHA" ]]; then
+            echo "::error::Commit lookup mismatch: expected ${TARGET_SHA}, got ${RESOLVED_SHA}."
+            exit 1
+          fi
+
+          COMPARE_STATUS="$(gh api "repos/${REPO}/compare/${TARGET_SHA}...main" --jq '.status')"
+          if [[ "$COMPARE_STATUS" != "identical" && "$COMPARE_STATUS" != "ahead" ]]; then
+            echo "::error::Tagged commit ${TARGET_SHA} is not on main (compare status: ${COMPARE_STATUS})."
+            exit 1
+          fi
+
+          # 3. Verify package.json version at exact tagged commit matches tag version
+          PKG_VERSION="$(
+            gh api "repos/${REPO}/contents/package.json?ref=${TARGET_SHA}" --jq '.content' \
+              | tr -d '\n' \
+              | base64 -d \
+              | jq -er '.version'
+          )"
+          if [[ "$PKG_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "::error::package.json version '${PKG_VERSION}' does not match tag version '${EXPECTED_VERSION}'."
+            exit 1
+          fi
+
+          # 4. Verify CHANGELOG.md at exact tagged commit has a non-empty section for this version
+          gh api "repos/${REPO}/contents/CHANGELOG.md?ref=${TARGET_SHA}" --jq '.content' \
+            | tr -d '\n' \
+            | base64 -d \
+            | python3 /dev/fd/3 "$EXPECTED_VERSION" >/dev/null 3<<'PY'
+          import re
+          import sys
+
+          version = sys.argv[1]
+          text = sys.stdin.read()
+          heading = re.compile(r"^## \[" + re.escape(version) + r"\](?:\s|$)", re.MULTILINE)
+          m = heading.search(text)
+          if not m:
+              sys.exit(f"CHANGELOG.md section for {version} not found")
+          rest = text[m.end():]
+          nl = rest.find("\n")
+          rest = rest[nl + 1:] if nl != -1 else ""
+          next_heading = re.search(r"^## \[", rest, re.MULTILINE)
+          section = rest[:next_heading.start()] if next_heading else rest
+          lines = section.rstrip().splitlines()
+          while lines and re.match(r"^\[[^\]]+\]:\s+\S+", lines[-1]):
+              lines.pop()
+          if not "\n".join(lines).strip():
+              sys.exit(f"CHANGELOG.md section for {version} is empty")
+          PY
+
+          # 5. Verify a successful ci.yml run on main with a passing Quality gate for this exact commit
+          RUN_IDS="$(
+            gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&branch=main&status=completed&per_page=100" \
+              | jq -r --arg sha "$TARGET_SHA" '
+                  .workflow_runs[]
+                  | select(
+                      .head_sha == $sha
+                      and .head_branch == "main"
+                      and (.event == "push" or .event == "workflow_dispatch")
+                      and .status == "completed"
+                      and .conclusion == "success"
+                    )
+                  | .id
+                '
+          )"
+
+          if [[ -z "$RUN_IDS" ]]; then
+            echo "::error::No completed successful ci.yml workflow run found on main for commit ${TARGET_SHA}."
+            exit 1
+          fi
+
+          QUALITY_VERIFIED=""
+          while IFS= read -r RUN_ID; do
+            [[ -z "$RUN_ID" ]] && continue
+            QUALITY_MATCH="$(
+              gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+                | jq -r '
+                    .jobs[]
+                    | select(
+                        .name == "Quality gate"
+                        and .status == "completed"
+                        and .conclusion == "success"
+                      )
+                    | .id
+                  '
+            )"
+            if [[ -n "$QUALITY_MATCH" ]]; then
+              QUALITY_VERIFIED="$RUN_ID"
+              break
+            fi
+          done <<< "$RUN_IDS"
+
+          if [[ -z "$QUALITY_VERIFIED" ]]; then
+            echo "::error::No successful 'Quality gate' job found in ci.yml runs on main for commit ${TARGET_SHA}."
+            exit 1
+          fi
+
+          # 6. Prevent overwriting an existing GitHub release for this tag
+          if RELEASE_ERR="$(gh api "repos/${REPO}/releases/tags/${TAG_NAME}" 2>&1 >/dev/null)"; then
+            echo "::error::GitHub release for tag '${TAG_NAME}' already exists."
+            exit 1
+          elif [[ "$RELEASE_ERR" != *"(HTTP 404)"* ]]; then
+            echo "::error::Failed to check existing GitHub release for '${TAG_NAME}': ${RELEASE_ERR}"
+            exit 1
+          fi
+
+          echo "Verified ${TAG_NAME} (${TARGET_SHA}) on main with package.json ${PKG_VERSION} and ci.yml Quality run ${QUALITY_VERIFIED}."
+
+  publish:
+    name: Publish GitHub release
+    runs-on: ubuntu-latest
+    needs: verify
+    if: needs.verify.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
+    steps:
+      - name: Publish verified GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Re-validate tag and commit format before using write token; never checkout or execute repo code
+          if [[ ! "$TAG_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Refusing to publish non-stable semver tag '${TAG_NAME}'."
+            exit 1
+          fi
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Refusing to publish invalid commit SHA '${TARGET_SHA}'."
+            exit 1
+          fi
+
+          VERSION="${TAG_NAME#v}"
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+
+          # Read CHANGELOG.md as plain data from the verified commit and extract this version's section
+          gh api "repos/${REPO}/contents/CHANGELOG.md?ref=${TARGET_SHA}" --jq '.content' \
+            | tr -d '\n' \
+            | base64 -d \
+            | python3 /dev/fd/3 "$VERSION" > "$NOTES_FILE" 3<<'PY'
+          import re
+          import sys
+
+          version = sys.argv[1]
+          text = sys.stdin.read()
+          heading = re.compile(r"^## \[" + re.escape(version) + r"\](?:\s|$)", re.MULTILINE)
+          m = heading.search(text)
+          if not m:
+              sys.exit(f"CHANGELOG.md section for {version} not found")
+          rest = text[m.end():]
+          nl = rest.find("\n")
+          rest = rest[nl + 1:] if nl != -1 else ""
+          next_heading = re.search(r"^## \[", rest, re.MULTILINE)
+          section = rest[:next_heading.start()] if next_heading else rest
+          lines = section.rstrip().splitlines()
+          while lines and re.match(r"^\[[^\]]+\]:\s+\S+", lines[-1]):
+              lines.pop()
+          body = "\n".join(lines).strip()
+          if not body:
+              sys.exit(f"CHANGELOG.md section for {version} is empty")
+          print(body)
+          PY
+
+          gh release create "$TAG_NAME" \
+            --repo "$REPO" \
+            --target "$TARGET_SHA" \
+            --title "$TAG_NAME" \
+            --notes-file "$NOTES_FILE" \
+            --verify-tag

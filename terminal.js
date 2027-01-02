@@ -15,7 +15,8 @@ export function job(j, r, repo) {
   // now and then GitHub leaves a job that's over marked as in progress. One with a result and an end is over.
   const status = j.status === 'completed' || j.conclusion && j.completed_at ? 'completed' : j.status === 'in_progress' ? 'in_progress' : LATER.has(j.status) ? 'waiting' : 'queued', runner = j.runner_name || null;
   return {id: j.id, repo, run: r.id, name: String(j.name || 'Job').slice(0, 200), flow: String(r.name || '').slice(0, 200), branch: String(r.head_branch || '').slice(0, 200), pr: pull(r), sha: r.head_sha || null, labels: (j.labels || []).slice(0, 20).map(l => String(l).slice(0, 80)),
-    grp: j.runner_group_name || null, runner, created: ms(j.created_at), started: runner && status !== 'queued' && status !== 'waiting' ? ms(j.started_at) : null, ended: status === 'completed' ? ms(j.completed_at) : null, status, how: j.conclusion || null, held: status === 'waiting' ? 1 : 0, u: /^https:\/\//.test(j.html_url || '') ? j.html_url : null};
+    grp: j.runner_group_name || null, runner, created: ms(j.created_at), started: runner && status !== 'queued' && status !== 'waiting' ? ms(j.started_at) : null, ended: status === 'completed' ? ms(j.completed_at) : null, status, how: j.conclusion || null, held: status === 'waiting' ? 1 : 0, u: /^https:\/\//.test(j.html_url || '') ? j.html_url : null,
+    event: typeof r.event === 'string' && r.event ? r.event.slice(0, 64) : null, runCreated: ms(r.created_at) || null, attempt: Number.isSafeInteger(j.run_attempt) && j.run_attempt > 0 ? j.run_attempt : null};
 }
 
 // ---- which plane a job is for: by its pull request, its branch, or the commit it was merged as. One still in the air comes first, then the last one that landed.
@@ -42,7 +43,8 @@ export function stand(s, jobs, at) {
 // A runner that only ever came for one job isn't missed when it goes. One that has been around for an hour is.
 export const missed = s => s.last - s.first >= HOUR;
 // the ones worth a place on the page
-export const seen = (slots, open, at) => slots.map(s => ({...s, ...stand(s, open, at)})).filter(s => s.state !== 'gone' && s.state !== 'idle' || missed(s));
+// `held` has the ones their own computer says it's holding back. That only counts for one that's away.
+export const seen = (slots, open, at, held = new Set()) => slots.map(s => ({...s, ...stand(s, open, at)})).map(s => (held.has(s.id) && (s.state === 'gone' || s.state === 'ready') ? {...s, state: 'held'} : s)).filter(s => s.state !== 'gone' && s.state !== 'idle' || missed(s));
 const byGroup = l => { const m = new Map(); for (const s of [...l].sort((a, b) => a.id.localeCompare(b.id, 'en', {numeric: true}))) { const g = low(s.grp); if (!m.has(g)) m.set(g, []); m.get(g).push(s); } return [...m].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])); };
 
 // ---- gate numbers. A group gets a letter and each of its runners a number, the first time they're seen, and they keep them. A runner without a known group gets a number alone.
@@ -86,10 +88,10 @@ export function day(jobs, gates, now) {
 
 // ---- everything the page shows. `mark` says which plane a job is for, `gates` has the numbers, and `just` has the job that ended at a stand moments ago.
 const END = j => (j.how === 'success' ? 'ok' : failed(j) ? 'bad' : j.how === 'cancelled' ? 'stop' : null), order = (a, b) => !a.letter - !b.letter || (a.letter || '').length - (b.letter || '').length || (a.letter || '').localeCompare(b.letter || '');
-export function yard({slots, jobs, past, at, now, names = {}, mark = () => ({}), stats = null, gates = new Map(), just = new Map(), bare = []}) {
+export function yard({slots, jobs, past, at, now, names = {}, mark = () => ({}), stats = null, gates = new Map(), just = new Map(), bare = [], held}) {
   const ours = Object.fromEntries(Object.entries(names).map(([k, v]) => [low(k), v])), theirs = new Map(slots.filter(s => s.grp).map(s => [low(s.grp), s.grp])), call = g => ours[g] || theirs.get(g) || g, open = jobs.filter(j => !over(j)), tell = j => ({id: j.id, n: j.name, flow: j.flow, repo: j.repo, branch: j.branch, pr: j.pr, u: j.u, on: j.runner || undefined, ...mark(j)});
   const letters = new Map([...gates.values()].filter(r => r.letter).map(r => [r.grp, r.letter])), last = s => { const x = !s.job && s.state !== 'gone' && just.get(s.id), how = x && END(x.job); return how ? {last: {...tell(x.job), how, at: x.at}} : {}; };
-  const crews = byGroup(seen(slots, open, at)).map(([g, l]) => ({id: g, name: call(g) || 'Runners', letter: letters.get(g) || null, stands: l.sort((a, b) => (gates.get(a.id)?.n ?? 1e9) - (gates.get(b.id)?.n ?? 1e9)).map(s => { const p = s.job && past.get(kind(s.job)); return {id: s.id, gate: sign(gates.get(s.id)), state: s.state, since: s.since, ...last(s), ...(s.job ? {job: {...tell(s.job), started: s.job.started, usual: p?.length >= 3 ? middle(p) : null, long: s.job.started && limit(p) !== null && now - s.job.started > limit(p) || undefined}} : {})}; })})).sort(order);
+  const crews = byGroup(seen(slots, open, at, held)).map(([g, l]) => ({id: g, name: call(g) || 'Runners', letter: letters.get(g) || null, stands: l.sort((a, b) => (gates.get(a.id)?.n ?? 1e9) - (gates.get(b.id)?.n ?? 1e9)).map(s => { const p = s.job && past.get(kind(s.job)); return {id: s.id, gate: sign(gates.get(s.id)), state: s.state, since: s.since, ...last(s), ...(s.job ? {job: {...tell(s.job), started: s.job.started, usual: p?.length >= 3 ? middle(p) : null, long: s.job.started && limit(p) !== null && now - s.job.started > limit(p) || undefined}} : {})}; })})).sort(order);
   const line = open.filter(j => j.status === 'queued').map(j => ({...tell(j), group: bound(j, slots), labels: j.labels, since: j.created})).sort((a, b) => a.since - b.since).map(j => ({...j, crew: j.group ? call(j.group) : null, letter: letters.get(j.group) || null}));
   // the jobs on GitHub's own machines. Each gets a new machine, so there's no gate to number and none stands open.
   const away = open.filter(j => going(j) && hosted(j)).sort((a, b) => a.started - b.started || a.id - b.id).map(j => { const p = past.get(kind(j)); return {id: 'job-' + j.id, gate: null, state: 'work', since: j.started, job: {...tell(j), started: j.started, usual: p?.length >= 3 ? middle(p) : null, long: limit(p) !== null && now - j.started > limit(p) || undefined}}; });
@@ -98,7 +100,7 @@ export function yard({slots, jobs, past, at, now, names = {}, mark = () => ({}),
   const care = [];
   for (const c of crews) for (const s of c.stands) if (s.state === 'gone') care.push({k: 'gone', stand: s.id, gate: s.gate, crew: c.name, since: s.since});
   for (const j of line) if (!j.group && now - j.since > LOST) care.push({k: 'lost', job: j});
-  for (const g of new Set(line.map(j => j.group).filter(Boolean))) { const l = line.filter(j => j.group === g); if (now - l[0].since > LINE) care.push({k: 'line', crew: g === HOSTED ? 'GitHub’s machines' : call(g), letter: letters.get(g) || null, own: g !== HOSTED, n: l.length, since: l[0].since}); }
+  for (const g of new Set(line.map(j => j.group).filter(Boolean))) { const l = line.filter(j => j.group === g); if (now - l[0].since > LINE) care.push({k: 'line', group: g, crew: g === HOSTED ? 'GitHub’s machines' : call(g), letter: letters.get(g) || null, own: g !== HOSTED, n: l.length, since: l[0].since}); }
   for (const c of crews) for (const s of c.stands) if (s.job?.long) care.push({k: 'long', stand: s.id, gate: s.gate, crew: c.name, job: s.job});
   for (const s of away) if (s.job.long) care.push({k: 'long', stand: s.id, gate: null, crew: 'GitHub’s machines', job: s.job});
   return {crews, away, line, early, care, stats: stats || tally(jobs, slots, crews, now, call)};
