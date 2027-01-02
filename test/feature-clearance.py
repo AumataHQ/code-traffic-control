@@ -1,6 +1,7 @@
 """Exercise the reporter against private synthetic records, including a single-file install."""
 import hashlib, importlib.util, json, runpy, shutil, socket, sqlite3, subprocess, sys, time, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 fixtures = runpy.run_path(str(Path(__file__).with_name("feature-crew.py")))
 r, root, add, at, SYNTHETIC_MARKER = (fixtures[k] for k in ("r", "root", "add", "at", "SYNTHETIC_MARKER"))
@@ -235,37 +236,40 @@ class TestShortIds(unittest.TestCase):
         self.assertFalse(r.MAKES_PR.search("gh pr create" + "\\n" * 20000 + "later"))
 
     def test_short_ids_are_sha256_at_the_existing_length(self):
+        old = lambda value: hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20]
         for value in ["request-1", 123, ("thread", 2)]:
             self.assertEqual(r.short(value), hashlib.sha256(str(value).encode()).hexdigest()[:20])
             self.assertEqual(len(r.short(value)), 20)
-            self.assertEqual(r.was(value), hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20])
-            self.assertEqual(r.stable(value), r.was(value))
-            self.assertNotEqual(r.short(value), r.was(value))
-            self.assertTrue(r.same_id(value, r.short(value)))
-            self.assertTrue(r.same_id(value, r.was(value)))
-            self.assertFalse(r.same_id(value, r.short("other")))
+            self.assertNotEqual(r.short(value), old(value))
+            self.assertTrue(r.same_id(value, r.tag(value)))
+            # A pre-upgrade ID fails closed: the reporter never derives it from the raw ID.
+            self.assertFalse(r.same_id(value, old(value)))
+            self.assertFalse(r.same_id(value, r.tag("other")))
+        self.assertFalse(hasattr(r, "was"))
 
-    def test_t3_answer_accepts_current_and_previous_ids_once_routed(self):
+    def test_t3_answer_accepts_the_current_id_and_fails_closed_on_the_old_one(self):
         t = object.__new__(r.T3)
         t.rows = lambda *a: [("request-1",)]
         t.asked = lambda thread, rid: [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]
-        for ask in [r.short("request-1"), r.was("request-1")]:
-            self.assertTrue(callable(t.answer("plane", ask, [{"pick": [1]}])))
-        with self.assertRaises(r.Refused):
-            t.answer("plane", r.short("request-2"), [{"pick": [1]}])
+        self.assertTrue(callable(t.answer("plane", r.tag("request-1"), [{"pick": [1]}])))
+        old = hashlib.sha1(b"request-1", usedforsecurity=False).hexdigest()[:20]
+        for ask in [old, r.tag("request-2")]:
+            with self.assertRaises(r.Refused):
+                t.answer("plane", ask, [{"pick": [1]}])
 
-    def test_codex_answer_accepts_current_and_previous_ids(self):
+    def test_codex_answer_accepts_the_current_id_and_fails_closed_on_the_old_one(self):
         s = object.__new__(r.Session)
         s.ask = {"id": "call-1", "qs": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}
         s.runs = [{"status": "running"}]
         app = object.__new__(r.Codex)
         app.all, app.read = {"job-1": s}, lambda session, helper=False: None
-        for ask in [r.short("call-1"), r.was("call-1")]:
-            self.assertTrue(callable(app.answer("job-1", ask, [{"pick": [0]}])))
-        with self.assertRaises(r.Refused):
-            app.answer("job-1", r.short("call-2"), [{"pick": [0]}])
+        self.assertTrue(callable(app.answer("job-1", r.tag("call-1"), [{"pick": [0]}])))
+        old = hashlib.sha1(b"call-1", usedforsecurity=False).hexdigest()[:20]
+        for ask in [old, r.tag("call-2")]:
+            with self.assertRaises(r.Refused):
+                app.answer("job-1", ask, [{"pick": [0]}])
 
-    def test_machine_passes_a_previous_id_answer_on_only_once(self):
+    def test_machine_passes_an_answer_on_only_once(self):
         sent = []
         class FakeCodex:
             def answer(self, job, ask, given):
@@ -276,11 +280,11 @@ class TestShortIds(unittest.TestCase):
         self.addCleanup(setattr, r, "STORE", old_store)
         m = object.__new__(r.Machine)
         m.given, m.t3, m.ver, m.apps = {}, None, "before", {"Codex": FakeCodex()}
-        answer = {"id": "envelope-1", "job": "codex:job-1", "ask": r.was("call-1"), "answers": [{"pick": [0]}]}
+        answer = {"id": "envelope-1", "job": "codex:job-1", "ask": r.tag("call-1"), "answers": [{"pick": [0]}]}
         self.assertTrue(m.answer(answer)["ok"])
         self.assertTrue(m.answer(answer)["ok"])
-        self.assertEqual(sent, [("job-1", r.was("call-1")), "sent"])
-        self.assertEqual(json.loads(store.read_text())["envelope-1"]["ask"], r.was("call-1"))
+        self.assertEqual(sent, [("job-1", r.tag("call-1")), "sent"])
+        self.assertEqual(json.loads(store.read_text())["envelope-1"]["ask"], r.tag("call-1"))
 
     def test_quota_ids_match_usage_tank_exactly(self):
         spec = importlib.util.spec_from_file_location("usage_for_test", Path(r.__file__).resolve().parent / "usage.py")
@@ -346,16 +350,80 @@ class TestShortIds(unittest.TestCase):
         self.assertEqual(launched, [])
         self.assertEqual(answers[i]["state"], "failed")
 
-    def test_session_job_carries_the_previous_id_only_as_a_local_note(self):
+    def machine(self, name, **attrs):
+        store, old_store = root / name, r.STORE
+        r.STORE = str(store)
+        self.addCleanup(setattr, r, "STORE", old_store)
+        m = object.__new__(r.Machine)
+        m.given, m.t3, m.ver, m.apps = {}, None, "before", {}
+        for k, v in attrs.items(): setattr(m, k, v)
+        return m
+
+    def test_codex_old_envelope_fails_closed_and_the_fresh_one_sends_once(self):
+        old = hashlib.sha1(b"call-1", usedforsecurity=False).hexdigest()[:20]
+        for n, order in enumerate([(old, r.tag("call-1")), (r.tag("call-1"), old)]):
+            calls = []
+            class FakeWire:
+                def __init__(self, path): self.path = path
+                def call(self, method, params): calls.append((method, params))
+            s = object.__new__(r.Session)
+            s.ask = {"id": "call-1", "qs": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}
+            s.runs, s.turn, s.root = [{"status": "running"}], "turn-1", str(root)
+            app = object.__new__(r.Codex)
+            app.all, app.read = {"job-1": s}, lambda session, helper=False: None
+            m = self.machine(f"once-codex-{n}.json", apps={"Codex": app})
+            with patch.object(r, "Wire", FakeWire):
+                results = [m.answer({"id": f"env-{i}", "job": "codex:job-1", "ask": ask,
+                                     "answers": [{"pick": [i]}]})["ok"] for i, ask in enumerate(order)]
+            # The old ID is never delivered; the fresh ID is delivered exactly once, so a
+            # retry after the failed old envelope cannot double-deliver.
+            self.assertEqual(results, [ask == r.tag("call-1") for ask in order])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "turn/steer")
+
+    def test_t3_old_envelope_fails_closed_and_the_fresh_one_sends_once(self):
+        old_id = hashlib.sha1(b"request-1", usedforsecurity=False).hexdigest()[:20]
+        for n, order in enumerate([(old_id, r.tag("request-1")), (r.tag("request-1"), old_id)]):
+            log = root / f"t3-sends-{n}.log"
+            cli = root / f"fake-t3-once-{n}"
+            cli.write_text(f"#!{sys.executable}\nimport sys\nopen({str(log)!r}, 'a').write(sys.stdin.read() + chr(10))\n")
+            cli.chmod(0o755)
+            old_bin, r.T3BIN = r.T3BIN, str(cli)
+            self.addCleanup(setattr, r, "T3BIN", old_bin)
+            t = object.__new__(r.T3)
+            t.rows = lambda *a: [("request-1",)]
+            t.asked = lambda thread, rid: [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]
+            m = self.machine(f"once-t3-{n}.json", t3=t)
+            results = [m.answer({"id": f"env-{i}", "job": "plane", "ask": ask,
+                                 "answers": [{"pick": [i]}]})["ok"] for i, ask in enumerate(order)]
+            self.assertEqual(results, [ask == r.tag("request-1") for ask in order])
+            self.assertEqual(log.read_text().splitlines(), ["B" if order[0] == old_id else "A"])
+
+    def test_t3_job_sends_only_the_current_question_id(self):
+        f = fixtures["TestCrew"]("test_t3_waits")
+        self.addCleanup(f.doCleanups)
+        f.t3()
+        f.db.execute(f"insert into {r.T}runtime_requests values (?,?,?,?,?)", ("plane", "request-1", "user_input", at(1), "pending"))
+        f.item(2, "user_input_request", requestId="request-1",
+               questions=[{"question": "Which?", "options": [{"label": "A"}]}])
+        job = next(j for j in f.tower.report()["jobs"] if j["id"] == "plane")
+        self.assertEqual(job["ask"]["id"], r.tag("request-1"))
+        self.assertNotIn("_askwas", job)
+        sent = json.dumps(r.Work().add([job]))
+        old = hashlib.sha1(b"request-1", usedforsecurity=False).hexdigest()[:20]
+        self.assertNotIn(old, sent)
+
+    def test_session_job_sends_only_the_current_question_id(self):
         s = object.__new__(r.Session)
         s.runs = [{"n": 1, "status": "running", "started": at(0), "done": None, "model": None}]
         s.ask = {"id": "call-1", "since": at(1), "qs": [{"question": "Which?", "options": [{"label": "A"}]}], "why": None}
         s.title = s.first = s.repo = s.model = s.native = None
         s.cwd, s.prs, s.heads, s.wrote, s.turn_wrote = "", set(), set(), set(), set()
         j = s.job("codex:job-1", at(-1))
-        self.assertEqual(j["ask"]["id"], r.short("call-1"))
-        self.assertEqual(j["_askwas"], r.stable("call-1"))
-        self.assertNotIn("_askwas", json.dumps(r.Work().add([j])))
+        self.assertEqual(j["ask"]["id"], r.tag("call-1"))
+        self.assertNotIn("_askwas", j)
+        old = hashlib.sha1(b"call-1", usedforsecurity=False).hexdigest()[:20]
+        self.assertNotIn(old, json.dumps(r.Work().add([j])))
 
 
 if __name__ == "__main__":

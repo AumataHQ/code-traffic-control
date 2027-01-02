@@ -23,6 +23,7 @@ create table if not exists repo(id text primary key, color integer, first intege
 create table if not exists flight(id text primary key, repo text, name text, agent text, machine text, took_off integer, ended integer, how text, json text, updated integer);
 create table if not exists eta(id text primary key, due integer, made integer, n integer, source text, held integer, since integer);
 create table if not exists answer(id text primary key, flight text, job text, machine text, ask text, device text, said text, body text, at integer, state text, error text, done integer);
+create table if not exists ask_alias(machine text, job text, new_id text, old_id text, primary key(machine, job, new_id));
 create table if not exists touched(key text primary key, repo text, at integer, files text);
 create table if not exists clash(id text, began integer, kind text, place text, names text, files text, same integer, ended integer, how text, useful integer, marked integer, device text, primary key(id, began));
 create table if not exists fuel(tank text, part text, at integer, left real, resets integer, primary key(tank, part, at));
@@ -40,7 +41,7 @@ const put = {
   heard: db.prepare('update machine set heard=? where id=?'), pull: db.prepare('insert into pull values(?,?,?) on conflict(key) do update set json=excluded.json, updated=excluded.updated'),
   repo: db.prepare('insert or ignore into repo values(?,?,?)'),
   eta: db.prepare('insert into eta(id,due,made,n,source,held,since,late,likely,slow) values(?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set due=excluded.due, made=excluded.made, n=excluded.n, source=excluded.source, held=excluded.held, since=excluded.since, late=excluded.late, likely=excluded.likely, slow=excluded.slow'),
-  answer: db.prepare('insert into answer values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set state=excluded.state, error=excluded.error, done=excluded.done'),
+  answer: db.prepare('insert into answer values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set ask=excluded.ask, state=excluded.state, error=excluded.error, done=excluded.done'),
   touched: db.prepare('insert into touched values(?,?,?,?) on conflict(key) do update set files=excluded.files'),
   clash: db.prepare('insert into clash values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id,began) do update set kind=excluded.kind, names=excluded.names, files=excluded.files, same=excluded.same, ended=excluded.ended, how=excluded.how, useful=excluded.useful, marked=excluded.marked, device=excluded.device'),
   flight: db.prepare('insert into flight values(?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set repo=excluded.repo,name=excluded.name,agent=excluded.agent,took_off=excluded.took_off,ended=excluded.ended,how=excluded.how,json=excluded.json,updated=excluded.updated')};
@@ -114,6 +115,10 @@ function callsign(f, all) {
 // Each machine collects its own. An answer is kept on record with the device it came from, and goes out for ten minutes at most.
 const answers = new Map(), place = new Map(), WAIT = 10 * 60e3, onWay = a => a.state === 'wait' || a.state === 'sent';
 for (const r of db.prepare('select * from answer where at>? order by at').all(Date.now() - 2 * DAY)) answers.set(r.id, {...r});
+// The one question-ID format transition, recorded when it is validated: a tagged new ID
+// keeps its pre-upgrade ID as an internal alias, so briefing keeps the item it already had.
+const askAlias = new Map(db.prepare('select * from ask_alias').all().map(r => [`${r.machine}\0${r.job}\0${r.new_id}`, r.old_id]));
+const putAlias = db.prepare('insert or ignore into ask_alias values(?,?,?,?)');
 const mark = (a, state, error = '') => { answers.set(a.id, a); Object.assign(a, {state, error, done: onWay({state}) ? null : Date.now()}); put.answer.run(a.id, a.flight, a.job, a.machine, a.ask, a.device, a.said, a.body, a.at, a.state, a.error, a.done); };
 const collect = id => [...answers.values()].filter(a => a.machine === id && onWay(a) && Date.now() - a.at < WAIT).map(a => { if (a.state === 'wait') mark(a, 'sent'); return {id: a.id, job: a.job, ask: a.ask, answers: JSON.parse(a.body)}; });
 const results = (id, l) => { for (const r of l || []) { const a = answers.get(r.id); if (a?.machine === id && onWay(a)) mark(a, r.ok ? 'done' : 'failed', r.ok ? '' : text(r.error) || 'It didn’t get through.'); } };
@@ -359,7 +364,10 @@ function look() {
   const was = JSON.stringify(crew); try { crew = crewNow(all, now); } catch (e) { console.error('crew', e); } if (JSON.stringify(crew) !== was) msg.crew = crew;
   if (change.length) msg.flights = change; if (gone.length) msg.gone = gone; if (s !== side) Object.assign(msg, JSON.parse(side = s));
   try {
-    const update = brief.update({now, all, machines, quiet: QUIET, sent, bags, crews, after, prs, hub, crew});
+    // Briefing alone sees the pre-upgrade ID where one was aliased, so its item keeps
+    // the key (and sequence) it had before the transition, across reports and restarts.
+    const briefAll = all.map(f => { const old = f.ask?.id && askAlias.get(`${f.machine}\0${f.id.replace(/@\d+$/, '')}\0${f.ask.id}`); return old ? {...f, ask: {...f.ask, id: old}} : f; });
+    const update = brief.update({now, all: briefAll, machines, quiet: QUIET, sent, bags, crews, after, prs, hub, crew});
     if (update) msg.briefing = update;
   } catch (e) { console.error('briefing', e.code || 'update failed'); }
   if (Object.keys(msg).length) say({now, ...msg});
@@ -447,6 +455,30 @@ function hear(id, body) {
   } else if (r.v === 1 && r.ok === true && !r.same) {
     const readings = [], report = clean(r, readings, now);
     report.cant = (r.cant || []).slice(0, 4).map(x => text(x, 40));
+    // Migration bridge, for exactly one explicit transition: an untagged pre-upgrade ID to
+    // the tagged current form, for the same machine, job and run, where the question the
+    // tower can see is unchanged — same nonempty opening time, kind, wording and full
+    // options. Only then is a held answer rekeyed to the new ID and the old ID recorded
+    // as its alias. Any other ID change is a different question: a stale answer is never
+    // transferred to it, and the reporter fails it closed so it can be given again.
+    const before = new Map((reports[id]?.jobs || []).filter(j => j.ask?.id).map(j => [j.id, j]));
+    const runOf = j => { const x = j.runs?.at(-1); return x ? `${x.n}|${x.started || x.asked || ''}` : ''; };
+    for (const j of report.jobs) {
+      const was = before.get(j.id), a = was?.ask, b = j.ask;
+      if (!a || !b?.id || a.id === b.id) continue;
+      const k = `${id}\0${j.id}\0${b.id}`;
+      if (askAlias.has(k) && askAlias.get(k) !== a.id) continue;
+      const valid = !a.id.startsWith('v2.') && b.id.startsWith('v2.') && a.since && a.since === b.since &&
+        a.kind === b.kind && a.text && a.text === b.text && JSON.stringify(a.qs) === JSON.stringify(b.qs) &&
+        runOf(was) && runOf(was) === runOf(j);
+      if (!valid) continue;
+      if (!askAlias.has(k)) { askAlias.set(k, a.id); putAlias.run(id, j.id, b.id, a.id); }
+      for (const x of answers.values()) {
+        if (x.machine !== id || x.job !== j.id || x.ask !== a.id) continue;
+        x.ask = b.id;
+        put.answer.run(x.id, x.flight, x.job, x.machine, x.ask, x.device, x.said, x.body, x.at, x.state, x.error, x.done);
+      }
+    }
     put.machine.run(id, m.heard, JSON.stringify(report));
     reports[id] = report; m.ok = true; m.error = ''; m.cant = report.cant; need();
     usage.fuel(readings);

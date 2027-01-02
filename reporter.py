@@ -33,15 +33,23 @@ def clip(s, n):
 
 # ---- questions, and passing on their answers
 short = lambda s: hashlib.sha256(str(s).encode()).hexdigest()[:20]
-# Established non-security IDs other local records already hold: quota tanks (as in usage.tank), luggage
-# notes and cleanup reservations. Their form must not change, or the records they key would be orphaned.
+# Established keys that persisted records already hold: luggage notes, checkout identities,
+# cleanup reservations and quota tanks (as in usage.tank). Their form must not change, or the
+# records they key would be orphaned. Question and transient IDs use the tagged sha256 form.
 stable = lambda s: hashlib.sha1(str(s).encode(), usedforsecurity=False).hexdigest()[:20]
-# A question ID sent before the move to sha256 has the established form, so it stays answerable.
-was = stable
+
+
+# The one explicit ID-format transition: current question IDs carry this tag, pre-upgrade
+# ones do not. The tower may rekey a queued answer across exactly that transition, and only
+# when the question it can see is unchanged in every other way.
+tag = lambda s: "v2." + short(s)
 
 
 def same_id(s, ask):
-    return ask in (short(s), was(s))
+    # Only the tagged current form. An answer addressed to a pre-upgrade ID fails closed here;
+    # the tower rekeys its queued answers across the validated transition, and a failed answer
+    # can simply be given again against the fresh question the reporter is now sending.
+    return tag(s) == ask
 
 
 FORM = 8  # more questions than this at once are answered in the app
@@ -67,7 +75,7 @@ def asking(i, since, qs, why):
     f = form(qs)
     if not why and not 0 < len(f) <= FORM:
         why = "many"
-    return {"id": short(i), "since": since, "kind": "user_input", "text": clip(f[0]["text"] if f else "It has a question.", 400), "qs": f[:FORM], "can": not why, "why": why}
+    return {"id": tag(i), "since": since, "kind": "user_input", "text": clip(f[0]["text"] if f else "It has a question.", 400), "qs": f[:FORM], "can": not why, "why": why}
 
 
 def words(q, a):
@@ -911,7 +919,7 @@ class Activity:
 
     def begin(self, t, call, name, args, cwd=None):
         if call is not None:
-            token = stable(call)
+            token = short(call)
             if token in self.calls:
                 if token == self.testing: self.testing = None
                 return
@@ -923,12 +931,12 @@ class Activity:
             if name == "TaskOutput" and params.get("block") is not True: return
             ids = params.get("ids") or params.get("targets") or params.get("receiver_thread_ids") or [params.get("task_id") or params.get("agent_id")]
             target = ids[0] if isinstance(ids, list) and len(ids) == 1 else None
-            if len(self.waits) < self.MAX: self.waits[stable(call)] = stable(target) if isinstance(target, str) and target else None
+            if len(self.waits) < self.MAX: self.waits[short(call)] = short(target) if isinstance(target, str) and target else None
             return
         if name == "write_stdin":
-            owner = self.processes.get(stable(params.get("session_id")))
+            owner = self.processes.get(short(params.get("session_id")))
             if owner in self.pending and len(self.polls) < self.MAX:
-                self.polls[stable(call)] = owner
+                self.polls[short(call)] = owner
                 if params.get("chars"): self.pending[owner] = (self.pending[owner][0], None)
             return
         if name in ("TaskList", "TaskGet", "Sleep", "poll") or name.endswith(("_status", "_wait")): return
@@ -942,11 +950,11 @@ class Activity:
             if test:
                 label, simple = test
                 self.local = {"label": label, "at": self.stamp(t), "result": "unknown", "edits": 0}
-                self.testing = stable(call) if simple and (call is not None or name == "command_execution") and not (
+                self.testing = short(call) if simple and (call is not None or name == "command_execution") and not (
                     params.get("run_in_background") or params.get("background") or params.get("tty")) else None
             elif self.local and self.test_attempt(cmd):
                 self.gap()
-            if cmd: key = stable((name, raw, params.get("cwd") or params.get("workdir") or cwd))
+            if cmd: key = short((name, raw, params.get("cwd") or params.get("workdir") or cwd))
         elif name in self.EDIT:
             action = "edit"
         elif name in ("Read", "Grep", "Glob", "read_file", "list_dir"):
@@ -956,7 +964,7 @@ class Activity:
         else:
             action = "tool"
         if action in ("edit", "read") and args:
-            key = stable((name, json.dumps(args, sort_keys=True), cwd))
+            key = short((name, json.dumps(args, sort_keys=True), cwd))
         if self.pending:
             # A returned session can stay open indefinitely. New foreground work
             # can retry, but overlapping attempts at the same operation cannot.
@@ -968,7 +976,7 @@ class Activity:
                 self.pending.clear()
                 self.processes.clear()
                 self.polls.clear()
-        self.pending[stable(call)] = (action, key)
+        self.pending[short(call)] = (action, key)
         self.record(t, action, "running", key)
 
     @staticmethod
@@ -985,13 +993,13 @@ class Activity:
         return "unknown"
 
     def finish(self, t, call, result, session=None, exit_result="unknown"):
-        token = stable(call)
+        token = short(call)
         self.waits.pop(token, None)
         owner = self.polls.pop(token, token)
         if owner not in self.pending: return
         if session is not None:
             if self.testing == owner: self.testing = None
-            if len(self.processes) < self.MAX: self.processes[stable(session)] = owner
+            if len(self.processes) < self.MAX: self.processes[short(session)] = owner
             return
         if token != owner and result == "unknown": return
         action, key = self.pending.pop(owner)
@@ -1034,10 +1042,10 @@ class Activity:
                     code = self.exit_result(p, data, {"exit_code": int(header[1])})
             self.finish(t, c, result, session, code)
         elif k == "exec_command_end":
-            owner = self.processes.get(stable(p.get("session_id")))
-            if owner in self.pending and stable(c) not in self.pending:
-                self.polls[stable(c)] = owner
-            elif stable(c) not in self.pending and p.get("command"):
+            owner = self.processes.get(short(p.get("session_id")))
+            if owner in self.pending and short(c) not in self.pending:
+                self.polls[short(c)] = owner
+            elif short(c) not in self.pending and p.get("command"):
                 self.begin(t, c, "exec_command", p["command"], p.get("cwd"))
             self.finish(t, c, self.outcome(p), exit_result=self.exit_result(p))
         elif k == "patch_apply_end" or k == "item_completed" and (p.get("item") or {}).get("type") == "FileChange":
@@ -1048,13 +1056,13 @@ class Activity:
             if call is None:
                 self.record(t, "edit", result)
             else:
-                if stable(call) not in self.pending:
+                if short(call) not in self.pending:
                     self.begin(t, call, "apply_patch", item.get("changes"), p.get("cwd"))
                 self.finish(t, call, result)
         elif k == "collab_waiting_begin":
             self.begin(t, c, k, p)
         elif k == "collab_waiting_end":
-            self.waits.pop(stable(c), None)
+            self.waits.pop(short(c), None)
 
     @classmethod
     def wait_target(cls, name, args, output, tasks, runs):
@@ -1080,7 +1088,7 @@ class Activity:
             known = tasks.get(task) if isinstance(task, str) else None
             target = out.get("childThreadId") or known
             if known and target != known: return
-        if isinstance(target, str) and target: return stable(target)
+        if isinstance(target, str) and target: return short(target)
 
     def t3(self, t, kind, p, row=0, tasks=None, runs=None):
         if kind == "file_change":
@@ -1141,7 +1149,7 @@ def crew(job, lead, members, observe=None):
     children, rows = {}, []
     for key, parent, status, role, activity in members:
         if status not in ended:
-            children.setdefault(parent, {})[stable(key)] = ids[key]
+            children.setdefault(parent, {})[short(key)] = ids[key]
     for key, parent, status, role, activity in members:
         row = {"id": ids[key], "parent": ids.get(parent, 0), "status": status}
         role = Activity.role(role)
@@ -1222,7 +1230,7 @@ class T3:
     def question(self, thread, rid, kind, at, n):
         """T3 Code's own command answers one question at a time, so a form with several is left to the app."""
         if kind != "user_input":
-            return {"id": short(rid), "since": at, "kind": kind, "text": "It wants permission to go on.", "qs": [], "can": False, "why": "permission"}
+            return {"id": tag(rid), "since": at, "kind": kind, "text": "It wants permission to go on.", "qs": [], "can": False, "why": "permission"}
         qs = self.asked(thread, rid)
         return asking(rid, at, qs, "t3" if not T3BIN else "many" if n > 1 or len(qs) != 1 or (qs[0].get("minSelections") or 1) > 1 else None)
 
@@ -1234,13 +1242,14 @@ class T3:
         def go():
             r = subprocess.run([T3BIN, "thread", "send", "--json", thread, "-"], input=said, text=True, capture_output=True, timeout=45, env={**os.environ, "T3CODE_HOME": HOME})
             if r.returncode: raise Refused(clip((r.stderr.strip() or r.stdout.strip() or "T3 Code refused it.").split("\n")[-1], 200))
+        go.key, go.forms = f"t3:{thread}:{tag(rid)}", (tag(rid),)
         return go
 
     def observe(self, thread, start, run=None):
         """Read new items and recheck open waits. A changed projection row is never a new attempt."""
         tasks = self.tasks.get(thread, {})
         children = set(tasks.values())
-        key = (thread, run, start, stable(tuple(tasks.items())))
+        key = (thread, run, start, short(tuple(tasks.items())))
         at, seen, actors = self.previous.get(key, (start, {}, {}))
         cols = self.columns["turn_items"]
         node = "i.node_id" if "node_id" in cols else "null"
@@ -1348,7 +1357,7 @@ class T3:
             if not known or not r.get("started"): return
             # A completed turn can still have PRs in the air. Revisit its
             # bounded window only when the thread or helper index changes.
-            key = (job["id"], run, updated, stable(tuple(self.tasks.get(job["id"], {}).items())))
+            key = (job["id"], run, updated, short(tuple(self.tasks.get(job["id"], {}).items())))
             if key in self.previous_tests:
                 if self.previous_tests[key]: job["local"] = self.previous_tests[key]
             else:
@@ -1426,7 +1435,7 @@ class T3:
         for job in jobs:
             parent = job["parent"]
             if (job["subagent"] and current[job["id"]]["status"] not in OVER
-                    and waits.get(parent) == stable(job["id"])):
+                    and waits.get(parent) == short(job["id"])):
                 job.setdefault("crew", {"members": []})["awaited"] = True
         self.turn_files = {k: v for k, v in self.turn_files.items() if k in runs}
         self.previous.clear()
@@ -1488,7 +1497,7 @@ class Session:
         repo = self.repo or (max(self.prs, key=lambda k: int(k.split("#")[1])).split("#")[0] if self.prs else None)
         ask = asking(self.ask["id"], self.ask["since"], self.ask["qs"], self.ask["why"]) if self.ask and self.running else None
         return {"id": key, "title": clip(self.title or self.first or "Untitled", 120), "project": clip(os.path.basename(self.cwd or ""), 60), "repo": repo,
-                "model": self.model, "runs": runs, "ask": ask, "prs": sorted(self.prs), "heads": sorted(self.heads - set(TRUNK)), "url": None, "_cwd": self.cwd, "_native": self.native, "_wrote": set(self.wrote), "_turn_wrote": set(self.turn_wrote), "_askwas": stable(self.ask["id"]) if ask else None, **more} if runs else None
+                "model": self.model, "runs": runs, "ask": ask, "prs": sorted(self.prs), "heads": sorted(self.heads - set(TRUNK)), "url": None, "_cwd": self.cwd, "_native": self.native, "_wrote": set(self.wrote), "_turn_wrote": set(self.turn_wrote), **more} if runs else None
 
 
 def stopped(job, t):
@@ -1628,7 +1637,7 @@ class Claude:
                 since = (now.get("statusUpdatedAt") or 0) / 1000
                 if not now and (tells or time.time() - os.path.getmtime(f) > 900): stopped(j, s.last)
                 elif now.get("status") == "idle" and iso(since) > s.last and time.time() - since > 6: j["runs"][-1].update(status="completed", done=iso(since)); j["ask"] = None
-                elif (now.get("status") == "waiting" or now.get("waitingFor")) and not j["ask"]: j["ask"] = {"id": short(sid + str(since)), "since": iso(since), "kind": "command", "text": "It wants permission to go on.", "qs": [], "can": False, "why": "permission"}
+                elif (now.get("status") == "waiting" or now.get("waitingFor")) and not j["ask"]: j["ask"] = {"id": tag(sid + str(since)), "since": iso(since), "kind": "command", "text": "It wants permission to go on.", "qs": [], "can": False, "why": "permission"}
             self.with_crew(s, j, now)
             out.append(j)
         return out
@@ -1647,7 +1656,10 @@ class Codex:
         if len(given) != len(fs): raise Refused("It asked something else in the meantime.")
         reply = [{"questionItemId": json.dumps(["request_user_input_async", s.ask["id"], n], separators=(",", ":")), "question": f["text"], "answer": words(f, g)} for n, (f, g) in enumerate(zip(fs, given))]
         body = "<send_user_message_question_reply>\n" + json.dumps(reply, ensure_ascii=False) + "\n</send_user_message_question_reply>\n"
-        return lambda: Wire(self.door(s)).call("turn/steer", {"threadId": i, "expectedTurnId": s.turn, "input": [{"type": "text", "text": body}]})
+        def go():
+            return Wire(self.door(s)).call("turn/steer", {"threadId": i, "expectedTurnId": s.turn, "input": [{"type": "text", "text": body}]})
+        go.key, go.forms = f"codex:{i}:{tag(s.ask['id'])}", (tag(s.ask["id"]),)
+        return go
 
     def __init__(self):
         self.all, self.looked, self.open, self.checked, self.under = {}, 0, set(), 0, {}
@@ -4112,16 +4124,27 @@ class Machine:
         i, job, ask = str(a["id"]), str(a["job"]), str(a["ask"])
         old = self.given.get(i)
         if not old:
+            mark = {}
             try:
                 if job.startswith("claude:"): raise Refused("Claude Code can't be answered from here.")
                 go = self.apps["Codex"].answer(job[6:], ask, a["answers"]) if job.startswith("codex:") else (self.t3 or T3()).answer(job, ask, a["answers"])
-                self.keep(i, ask=ask, ok=None)
-                go()
-                self.keep(i, ask=ask, ok=True)
-            except Refused as e: self.keep(i, ask=ask, ok=False, error=str(e))
+                # The tower keys answers by the question ID it last saw, which changes form at the
+                # sha256 upgrade. The same open question can therefore arrive twice, under two
+                # envelope and question IDs. Only the first of those may be passed on.
+                key, forms = getattr(go, "key", None), getattr(go, "forms", ())
+                dup = next((v for v in self.given.values() if v.get("ok") is not False
+                            and (key and v.get("on") == key or v.get("ask") in forms)), None) if key else None
+                if dup is not None:
+                    self.keep(i, ask=ask, ok=dup.get("ok"), on=key, **({"error": dup["error"]} if dup.get("error") else {}))
+                else:
+                    mark = {"on": key} if key else {}
+                    self.keep(i, ask=ask, ok=None, **mark)
+                    go()
+                    self.keep(i, ask=ask, ok=True, **mark)
+            except Refused as e: self.keep(i, ask=ask, ok=False, error=str(e), **mark)
             except (OSError, sqlite3.Error, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError) as e:
                 print(f"answer not passed on: {type(e).__name__} {e}", file=sys.stderr, flush=True)
-                self.keep(i, ask=ask, ok=None if i in self.given else False, error="" if i in self.given else "It couldn't be passed on.")
+                self.keep(i, ask=ask, ok=None if i in self.given else False, error="" if i in self.given else "It couldn't be passed on.", **mark)
             self.ver = None
             old = self.given[i]
         return {"id": i, "ok": old["ok"] is True, "error": old.get("error") or ("" if old["ok"] else "It may not have arrived.")}
@@ -4144,10 +4167,11 @@ class Machine:
             except (sqlite3.Error, KeyError, TypeError, ValueError) as e:
                 self.t3 = self.ver = None
                 return {"v": 1, "ok": False, "error": clip(f"{type(e).__name__}: {e}", 200), "jobs": []}
-        # Codex writes an answer down only when its agent reads it, which can take a minute. It counts as answered once it's sent.
+        # An answered question counts as answered once it's sent, so it isn't offered again
+        # while the agent is still reading the answer.
         sent = {v["ask"] for v in self.given.values() if v["ok"]}
-        for j in self.kept["Codex"]:
-            if j["ask"] and (j["ask"]["id"] in sent or j.get("_askwas") in sent): j["ask"] = None
+        for j in self.t3jobs + [j for k in self.kept for j in self.kept[k]]:
+            if j.get("ask") and j["ask"]["id"] in sent: j["ask"] = None
         self.instruments._t3 = self.t3
         alljobs = self.t3jobs + [j for k in self.kept for j in self.kept[k]]
         active = {j["id"] for j in self.t3jobs if j.get("via") == "t3" and j.get("_provider") in self.instruments.KNOWN
@@ -4177,7 +4201,7 @@ def main():
         try:
             r = here.report()
             cleanups.extend(cleanup.poll())
-            mark = hashlib.sha1(json.dumps(r, sort_keys=True).encode()).hexdigest()
+            mark = hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
             # it looks in more often while a question is open, so an answer doesn't wait
             if mark != told or results or cleanups or time.time() - beat > (1 if any((j["ask"] or {}).get("can") for j in r["jobs"]) else 10):
                 body = {**(r if mark != told else {"v": 1, "same": True}), "results": results}
