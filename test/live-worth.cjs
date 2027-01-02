@@ -39,5 +39,59 @@ const {fs, chromium, exe, ok, wait, D, ask, start, stop, J, rep} = require('./ki
     await show(p, [gauge(0, {name: 'W'.repeat(40)})]); await p.waitForFunction(() => /WWW/.test(document.querySelector('.tk h2')?.textContent)); ok(`a long name fits at ${name}`, await p.evaluate(() => { const e = document.querySelector('.tk h2'); return e.scrollWidth <= e.clientWidth && document.documentElement.scrollWidth <= innerWidth; }));
     await show(p, [gauge(0, {worth: {text: '<img src=x>', notes: ['<b>x</b>']}})]); await p.waitForFunction(() => /<img/.test(document.querySelector('.worth').textContent)); ok(`text stays text at ${name}`, await p.locator('#panel img').count() === 0); ok(`no page errors at ${name}`, !p.logs.length, p.logs.join()); await p.close();
   }));
+  // Viewer time zone localization for "Measured over ... through <date>." while keeping explicit promo dates unchanged.
+  {
+    const cross = Date.parse('2026-11-25T02:00:00Z');
+    const c = await b.newContext({viewport: {width: 1280, height: 800}, locale: 'en-US', timezoneId: 'Asia/Tokyo', reducedMotion: 'reduce'});
+    const p = await c.newPage(); p.logs = []; p.on('pageerror', e => p.logs.push(e.message));
+    await p.addInitScript(() => { window.EventSource = class {}; });
+    await p.goto(`http://127.0.0.1:${P}/`);
+    const zone = p.getByRole('combobox', {name: 'Time zone'});
+    const oldOffer = l({old: true, to: cross, offer: OFFER});
+    const fallbackText = 'A full week is worth about $2,600 of API use. Measured over 24 points, through November 25.';
+    await show(p, [gauge(0, {read: cross, worth: oldOffer}), gauge(1, {level: null, limits: [], read: cross, worth: oldOffer})]);
+    await p.click('#fuel');
+    await p.waitForSelector('.worth');
+    // Default Automatic (Asia/Tokyo): Nov 25, promo unchanged
+    ok('worth through follows default browser timezone', /Measured over 24 points, through November 25\.$/.test(await p.textContent('.worth')), await p.textContent('.worth'));
+    ok('no-reading Last read and worth through both show Nov 25 in default timezone', /Last read Nov 25\./.test(await p.textContent('#panel')) && /through November 25\.$/.test(await p.locator('.worth').nth(1).textContent()), await p.textContent('#panel'));
+    ok('promo until stays unchanged in default timezone', (await p.textContent('.worth + .calm')).includes('Usage counts half until January 3.'), await p.textContent('.worth + .calm'));
+    // Switch to America/New_York across NY midnight: Nov 24, matching Last read day; promo still January 3
+    await zone.selectOption('America/New_York');
+    ok('worth through crosses NY midnight to November 24', /Measured over 24 points, through November 24\.$/.test(await p.textContent('.worth')), await p.textContent('.worth'));
+    ok('no-reading Last read and worth through both show Nov 24 in New York', /Last read Nov 24\./.test(await p.textContent('#panel')) && /through November 24\.$/.test(await p.locator('.worth').nth(1).textContent()), await p.textContent('#panel'));
+    ok('promo until stays unchanged in New York', (await p.textContent('.worth + .calm')).includes('Usage counts half until January 3.'), await p.textContent('.worth + .calm'));
+    // Switch to UTC: Nov 25; reset to Automatic: falls back to device timezone (Asia/Tokyo -> Nov 25)
+    await zone.selectOption('UTC');
+    ok('worth through shows November 25 in UTC', /Measured over 24 points, through November 25\.$/.test(await p.textContent('.worth')), await p.textContent('.worth'));
+    await zone.selectOption('');
+    ok('resetting to Automatic falls back to device timezone', /Measured over 24 points, through November 25\.$/.test(await p.textContent('.worth')), await p.textContent('.worth'));
+    // Absent and malformed through fields fall back cleanly to server text without crashing
+    await zone.selectOption('America/New_York');
+    const absent = {state: 'ready', text: fallbackText, notes: [], usd: {mid: 2600}, points: 24, complete: true};
+    await show(p, [
+      gauge(0, {worth: absent}),
+      gauge(1, {worth: {...absent, through: null}}),
+      gauge(2, {worth: {...absent, through: '2026-11-24'}}),
+      gauge(3, {worth: {...absent, through: 1e20}}),
+      gauge(4, {worth: {...absent, through: -1}}),
+    ]);
+    await p.waitForFunction(() => document.querySelectorAll('.worth').length === 5);
+    const texts = await p.locator('.worth').allTextContents();
+    ok('absent and malformed through fall back cleanly to server text', texts.every(t => t === fallbackText), JSON.stringify(texts));
+    ok('no page errors during worth timezone checks', !p.logs.length, p.logs.join());
+    await c.close();
+    // Default Automatic in New York localizes server UTC text without explicit picker change
+    const nyCtx = await b.newContext({viewport: {width: 1280, height: 800}, locale: 'en-US', timezoneId: 'America/New_York', reducedMotion: 'reduce'});
+    const ny = await nyCtx.newPage(); ny.logs = []; ny.on('pageerror', e => ny.logs.push(e.message));
+    await ny.addInitScript(() => { window.EventSource = class {}; });
+    await ny.goto(`http://127.0.0.1:${P}/`);
+    await show(ny, [gauge(0, {read: cross, worth: {state: 'ready', text: fallbackText, notes: oldOffer.notes, usd: {mid: 2600}, points: 24, through: cross, complete: true}})]);
+    await ny.click('#fuel');
+    await ny.waitForSelector('.worth');
+    ok('default Automatic NY timezone localizes UTC server text to November 24', /Measured over 24 points, through November 24\.$/.test(await ny.textContent('.worth')), await ny.textContent('.worth'));
+    ok('no page errors in NY Automatic check', !ny.logs.length, ny.logs.join());
+    await nyCtx.close();
+  }
   ok('the tower’s log is clean', !s.log, s.log); await Promise.all([stop(s), stop(x)]); await b.close(); fs.rmSync(D, {recursive: true});
 })().catch(e => { console.log('FAIL crashed', e.stack.slice(0, 900)); process.exit(1); });

@@ -1831,6 +1831,7 @@ class Fuel:
     def __init__(self):
         self.looked = self.asked = 0
         self.tanks, self.agy = [], None
+        self.worker, self.check = None, 0
 
     def homes(self):
         """The folder of every account: the usual ones, and those T3 Code was given, with the names they have there."""
@@ -1892,10 +1893,20 @@ class Fuel:
             if out: self.agy = {"app": "antigravity", "id": stable("antigravity:" + socket.gethostname()), "name": None, "read": iso(time.time()), "limits": out}
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e: print(f"can't read Antigravity's allowance: {type(e).__name__}", file=sys.stderr, flush=True)
 
+    def refresh(self, ticket):
+        if type(ticket) is int and ticket > 0 and ticket != self.check:
+            self.check = ticket
+            self.looked = 0
+            if not self.checking(): self.asked = 0
+
+    def checking(self):
+        return self.worker is not None and self.worker.is_alive()
+
     def look(self):
-        if self.AGY and time.time() - self.asked > 300:
+        if self.AGY and time.time() - self.asked > 300 and not self.checking():
             self.asked = time.time()
-            threading.Thread(target=self.ask, daemon=True).start()
+            self.worker = threading.Thread(target=self.ask, daemon=True)
+            self.worker.start()
         if time.time() - self.looked > 60:
             self.looked, self.tanks = time.time(), []
             for read, homes in zip((self.claude, self.codex), self.homes()):
@@ -4244,6 +4255,8 @@ def main():
     while True:
         try:
             r = here.report()
+            if r.get("ok"):
+                r["fuelCheck"] = 0 if here.fuel.checking() else here.fuel.check
             cleanups.extend(cleanup.poll())
             mark = hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
             # it looks in more often while a question is open, so an answer doesn't wait
@@ -4252,6 +4265,9 @@ def main():
                 if cleanups: body["cleanupResults"] = cleanups
                 a = send(body)
                 told, beat, results, cleanups = (None if a.get("again") else mark), time.time(), [], []
+                if a.get("refreshFuel") and a["refreshFuel"] != here.fuel.check:
+                    here.fuel.refresh(a["refreshFuel"])
+                    told = None
                 results = [here.answer(x) for x in a.get("answers") or []]
                 if a.get("cleanups"): cleanup.accept(here, a["cleanups"])
                 if results or cleanup.pending: continue

@@ -108,6 +108,16 @@ function pick(db, source, driver, pool, now) {
   return {id: pool, name: POOLS[driver][pool].name, part: POOLS[driver][pool].part, mins, left: 100 - used, resets: hasReset ? resets : null, read: checked};
 }
 
+export function mappedSources(dir) {
+  if (typeof dir !== 'string' || !dir.trim()) return null;
+  try {
+    const file = fs.realpathSync(dir) + '/fuel-sources.json';
+    const stat = fs.lstatSync(file);
+    if (stat.isFile() && stat.size <= MAX_MAP_BYTES) return readSources(fs.readFileSync(file, 'utf8'));
+  } catch {}
+  return null;
+}
+
 // Tanks from a mapped directory as of now. Returns [] on any missing, bad or
 // unreadable input. Nothing here writes to the store or tower.
 export function localTanks(dir, now, {db: injected} = {}) {
@@ -115,10 +125,9 @@ export function localTanks(dir, now, {db: injected} = {}) {
   let db = injected;
   try {
     const base = fs.realpathSync(dir); if (!fs.statSync(base).isDirectory()) return [];
-    const mapPath = base + '/fuel-sources.json', dbPath = base + '/provider-bars.db';
-    const mapStat = fs.lstatSync(mapPath); if (!mapStat.isFile() || mapStat.size > MAX_MAP_BYTES) return [];
+    const dbPath = base + '/provider-bars.db';
     if (!db && !fs.lstatSync(dbPath).isFile()) return [];
-    const sources = readSources(fs.readFileSync(mapPath, {encoding: 'utf8', flag: 'r'}));
+    const sources = mappedSources(base);
     if (!sources || !sources.size) return [];
     if (!db && !(db = openDb(dbPath))) return [];
     const out = [];
@@ -130,7 +139,7 @@ export function localTanks(dir, now, {db: injected} = {}) {
         if (limit) limits.push(limit);
       }
       if (!limits.length) continue;
-      out.push({id: publicId(label), app, name: label, read: Math.max(...limits.map(l => l.read)), credits: null, limits});
+      out.push({id: publicId(label), app, name: label, read: Math.min(...limits.map(l => l.read)), credits: null, limits});
     }
     return out;
   } catch { return []; } finally { if (db && !injected) try { db.close(); } catch {} }
@@ -143,9 +152,9 @@ export function localTanks(dir, now, {db: injected} = {}) {
 export function localFuel(dir, {every = EVERY, now = Date.now, read = localTanks} = {}) {
   if (typeof dir !== 'string' || !dir.trim()) return () => [];
   let at = null, tanks = [];
-  return () => {
+  return (force = false) => {
     const t = now();
-    if (at !== null && t - at < every) return tanks;
+    if (!force && at !== null && t - at < every) return tanks;
     at = t; // failed refreshes wait a full interval too
     try { const r = read(dir, t); tanks = Array.isArray(r) ? r : []; } catch { tanks = []; }
     return tanks;

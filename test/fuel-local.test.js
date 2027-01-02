@@ -230,3 +230,70 @@ test('tower /state shows local gauges when MEISTERMOTO_FUEL_DIR is set and none 
     if (fs.existsSync(usageDb)) { const u = new DatabaseSync(usageDb, {readOnly: true}); const tables = u.prepare("select name from sqlite_master where type='table'").all().map(r => r.name); const text = tables.map(t => JSON.stringify(u.prepare('select * from "' + t.replaceAll('"', '""') + '"').all())).join(''); u.close(); for (const x of [M1, G1, G2, 'Muse', 'Grok Build']) assert.ok(!text.includes(x), 'local data never enters usage.db'); }
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
+
+test('the tower checks every ten minutes without a viewer, sharing one check with manual requests', async t => {
+  const {startRefresh} = await import('../usage-refresh.js');
+  t.mock.timers.enable({apis: ['Date', 'setInterval'], now: NOW});
+  const calls = [], machines = [];
+  let release;
+  const refresh = startRefresh({
+    collect: since => new Promise(resolve => { calls.push(since); release = resolve; }),
+    reporters: since => machines.push(since),
+    changed() {}
+  });
+  t.mock.timers.tick(599999);
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls, [NOW + 600000]);
+  const a = refresh.check();
+  assert.equal(a, refresh.check());
+  assert.equal(refresh.status().busy, true);
+  release(['Muse']);
+  await a;
+  assert.deepEqual(refresh.status().missing, ['Muse']);
+  t.mock.timers.tick(599999);
+  const manual = refresh.check();
+  t.mock.timers.tick(1);
+  assert.equal(calls.length, 2);
+  release([]);
+  await manual;
+  t.mock.timers.tick(600000);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(machines, calls);
+  release([]);
+  await refresh.check();
+  refresh.stop();
+  t.mock.timers.tick(600000);
+  assert.equal(calls.length, 3);
+});
+
+test('older displayed limit is never counted as fresh due to a newer sibling and partial Muse fails freshness', async () => {
+  const {freshTank} = await import('../usage-refresh.js');
+  const dir = tmp(), old = NOW - 4 * H, since = NOW - 5e3;
+  const rows = [
+    [M1, 'muse', 'session', 25, old, NOW + H, 300, old],
+    [M1, 'muse', 'weekly', 40, NOW, NOW + 5 * DAY, 10080, NOW],
+    [G1, 'cursor', 'totalPercentUsed', 30, NOW, NOW + 5 * DAY, 10080, NOW],
+    [G1, 'cursor', 'autoPercentUsed', 55, old, NOW + 5 * DAY, 10080, old],
+    [G2, 'cursor', 'totalPercentUsed', 20, NOW, NOW + 3 * DAY, 10080, NOW],
+  ];
+  store(dir, rows); map(dir, {[M1]: 'Muse', [G1]: 'Grok Build 1', [G2]: 'Grok Build 2'});
+  try {
+    const tanks = localTanks(dir, NOW);
+    const muse = tanks.find(t => t.name === 'Muse');
+    const g1 = tanks.find(t => t.name === 'Grok Build 1');
+    const g2 = tanks.find(t => t.name === 'Grok Build 2');
+    assert.equal(muse.read, old, 'tank read uses the oldest displayed limit');
+    assert.deepEqual(muse.limits.map(l => [l.id, l.read]), [['session', old], ['weekly', NOW]]);
+    assert.equal(g1.read, old, 'Cursor tank read uses the oldest displayed limit');
+    assert.equal(g2.read, NOW);
+    assert.equal(freshTank(muse, since), false, 'older 5-hour sibling prevents false Muse freshness');
+    assert.equal(freshTank(g1, since), false, 'older Cursor sibling prevents false Cursor freshness');
+    assert.equal(freshTank(g2, since), true, 'single fresh Cursor limit is fresh');
+    // Partial Muse response (only weekly present and fresh, session absent/expired) is still not fresh.
+    assert.equal(freshTank({app: 'muse', name: 'Muse', read: NOW, limits: [{id: 'weekly', read: NOW}]}, since), false);
+    assert.equal(freshTank({app: 'muse', name: 'Muse', read: NOW, limits: [{id: 'session', read: NOW}]}, since), false);
+    // Complete Muse reading (both session and weekly fresh, even split across native + fallback timestamps) is fresh.
+    assert.equal(freshTank({app: 'muse', name: 'Muse', read: since, limits: [{id: 'session', read: NOW}, {id: 'weekly', read: since}]}, since), true);
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+});

@@ -24,6 +24,7 @@ Notes:
 - Which areas and paths changed, and who covers each area?
 - Does this affect storage or CI and release permissions?
 - Is independent review required? If exempt, explain why. Otherwise fill in the evidence below or mark it pending.
+- Does this affect codetrafficcontrol.com? Note the affected website content (such as copy, screenshots, or links) or why no update is needed. Maintainers handle website updates and publication.
 - Are any private paths, credentials, local databases, or real session records excluded from this pull request?
 
 ### Independent review evidence

@@ -113,11 +113,11 @@ test('fast mode without a price is still named', t => {
 });
 test('the tower takes only a short, known answer from the calculation', async t => {
   const dir = folder(t), quiet = t.mock.method(console, 'error', () => {}); fs.writeFileSync(dir + '/usage.db', '');
-  const good = {state: 'ready', text: 'A', notes: ['B'], usd: {low: 1, high: 2}, points: 12, complete: true}, wait = {state: 'measuring', text: 'A', notes: [], complete: false};
+  const good = {state: 'ready', text: 'A', notes: ['B'], usd: {low: 1, high: 2}, points: 12, complete: true}, wait = {state: 'measuring', text: 'A', notes: [], complete: false}, dated = {...good, through: Date.parse('2026-11-25T02:00:00Z')};
   const reply = async raw => { const f = dir + '/reply.mjs'; fs.writeFileSync(f, `process.stdout.write(${typeof raw === 'string' ? raw : JSON.stringify(JSON.stringify(raw))})`); return new Promise(done => startMeter(dir, [], done, {first: 1, every: 1e9, file: pathToFileURL(f)})); };
-  assert.deepEqual(await reply({[A]: good, [B]: wait}), {[A]: good, [B]: wait}); assert.equal(quiet.mock.callCount(), 0);
+  assert.deepEqual(await reply({[A]: good, [B]: wait, [C]: dated}), {[A]: good, [B]: wait, [C]: dated}); assert.equal(quiet.mock.callCount(), 0);
   const bad = [[], null, 7, {[A]: null}, {name: good}, {[A]: {...good, extra: 'PRIVATE'}}, {[A]: {...good, text: 'x'.repeat(2000)}}, {[A]: {...good, text: 5}}, {[A]: {state: 'ready', text: 'A'}}, {[A]: {...good, notes: 'B'}}, {[A]: {...good, notes: [5]}}, {[A]: {...good, notes: Array(50).fill('B')}},
-    {[A]: {...good, usd: {mid: -1}}}, {[A]: {...good, usd: {mid: 1, more: 2}}}, {[A]: {...good, usd: undefined}}, {[A]: {...wait, usd: {mid: 1}, points: 1}}, {[A]: {...good, state: 'done'}}, {[A]: {...good, complete: 1}}, "'{'", "''", "'{\"__proto__\":{}}'", "'x'.repeat(12 * 1024 * 1024)"];
+    {[A]: {...good, usd: {mid: -1}}}, {[A]: {...good, usd: {mid: 1, more: 2}}}, {[A]: {...good, usd: undefined}}, {[A]: {...good, through: null}}, {[A]: {...good, through: '2026-11-25'}}, {[A]: {...good, through: 0}}, {[A]: {...good, through: -1}}, {[A]: {...good, through: 1e20}}, {[A]: {...wait, through: dated.through}}, {[A]: {...wait, usd: {mid: 1}, points: 1}}, {[A]: {...good, state: 'done'}}, {[A]: {...good, complete: 1}}, "'{'", "''", "'{\"__proto__\":{}}'", "'x'.repeat(12 * 1024 * 1024)"];
   const said = () => quiet.mock.calls.filter(c => c.arguments[0] === 'usage meter').length; // and not Node's own note about the many listeners in this test
   for (const b of bad) { const n = said(); assert.deepEqual(await reply(b), {}, JSON.stringify(b)?.slice(0, 90)); assert.equal(said(), n + 1); }
   assert.doesNotMatch(JSON.stringify(quiet.mock.calls.map(c => c.arguments)), /PRIVATE|xxx/); assert.ok(quiet.mock.calls.filter(c => c.arguments[0] === 'usage meter').every(c => c.arguments.join(' ').length < 60));
@@ -224,10 +224,22 @@ test('a full bar below $2 is told to the cent, and the page rounds what the comm
   const a = run(.2); assert.match(a.page.text, /worth about \$0\.22 of/); assert.equal(a.plan.state, 'ready'); const b = run(.2, {machines: ['studio', 'mac']}); assert.match(b.page.text, /worth at least \$0\.22 of/); assert.equal(b.plan.atLeast, .22);
   const c = run(1124.999); assert.deepEqual([c.plan.value.normal.full.mid, c.page.usd], [1250, {mid: 1300}]);
 });
-test('a figure from more than three days ago says when it was measured', t => {
+test('a figure from more than three days ago says when it was measured', async t => {
   const at = days => told(t, now => [{points: 24, end: now - now % 6e5 - days * DAY}], {change: (db, now) => db.prepare("insert into bar(tank,part,read,app,name,scoped,mins,left,resets,seen,plan) values(?,'weekly_all',?,'claude',null,0,10080,95,?,null,'default_claude_max_20x')").run(A, now - 6e4, now + 5 * DAY)});
-  const old = at(20), then = new Date(NOW - NOW % 6e5 - 20 * DAY); assert.ok(old.page.text.endsWith(`Measured over 24 points, through ${then.toLocaleDateString('en-US', {month: 'long', day: 'numeric'})}.`), old.page.text); assert.deepEqual([old.plan.old, old.plan.measuredThrough], [true, then.toLocaleDateString('en-CA')]);
-  const fresh = at(2); assert.match(fresh.page.text, /Measured over 24 points\.$/); assert.deepEqual([fresh.plan.old, fresh.plan.measuredThrough], [false, null]);
+  const old = at(20), then = new Date(NOW - NOW % 6e5 - 20 * DAY);
+  assert.ok(old.page.text.endsWith(`Measured over 24 points, through ${then.toLocaleDateString('en-US', {month: 'long', day: 'numeric'})}.`), old.page.text);
+  assert.equal(old.page.through, then.getTime());
+  assert.deepEqual([old.plan.old, old.plan.measuredThrough], [true, then.toLocaleDateString('en-CA')]);
+  const fresh = at(2); assert.match(fresh.page.text, /Measured over 24 points\.$/); assert.equal(Object.hasOwn(fresh.page, 'through'), false); assert.deepEqual([fresh.plan.old, fresh.plan.measuredThrough], [false, null]);
+  // startMeter accepts the optional through timestamp so older plan values stay visible end-to-end
+  const dir = folder(t), now = Date.now(), end = now - now % 6e5 - 5 * DAY;
+  seed(dir, now, [{points: 24, end}]);
+  const db = new DatabaseSync(dir + '/usage.db'); db.prepare("insert into bar(tank,part,read,app,name,scoped,mins,left,resets,seen,plan) values(?,'weekly_all',?,'claude',null,0,10080,95,?,null,'default_claude_max_20x')").run(A, now - 6e4, now + 5 * DAY); db.close();
+  const quiet = t.mock.method(console, 'error', () => {});
+  const out = await new Promise(done => startMeter(dir, ['studio'], done, {first: 1, every: 1e9}));
+  assert.equal(quiet.mock.callCount(), 0);
+  assert.equal(out[A]?.through, end);
+  assert.match(out[A]?.text || '', /Measured over 24 points, through [A-Z][a-z]+ \d{1,2}\.$/);
 });
 
 test('storage-only CLI summary omits unsupported providers before naming accounts, including bars', async t => {

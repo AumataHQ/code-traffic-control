@@ -162,15 +162,50 @@ const launch = async () => {
     assert.equal(queries.filter(q => q[3].includes('deployments(')).length, 1);
     console.log('pass Read-only synthetic requests, saved landing time and results survive an offline restart.');
     const agentRun = {n: 1, asked: ago(20), started: ago(20), status: 'running'};
-    const report = () => ask(port, '127.0.0.2', 'POST', '/report', rep([J(12, {repo, prs: [repo + '#5'], runs: [agentRun]})]));
+    const report = (...extra) => ask(port, '127.0.0.2', 'POST', '/report', rep([J(12, {repo, prs: [repo + '#5'], runs: [agentRun]}), ...extra]));
     const agent = s => s.flights.find(f => f.id === 't12@1');
     assert.equal((await report())[0], 200);
     const active = agent(await until(s => agent(s)?.observedMerges?.[0].state === 'recovered'));
     assert.equal(active.after, undefined);
     assert.equal(active.ph.at(-1)[1], 'air');
     await stop(server); server = null;
+    // PR 7 is still cached at hour 27. Its failed deployment must survive a
+    // calendar-only snapshot at hour 51, after the pull has aged out.
+    server = await start(true, 27);
+    const pair = J(13, {repo, prs: [repo + '#7'], runs: [{n: 1, asked: ago(910), started: ago(910), status: 'completed', done: ago(-26.5 * 60)}]});
+    const pairFlight = s => s.flights.find(f => f.id === 't13@1');
+    assert.equal((await report(pair))[0], 200);
+    const firstMerge = pairFlight(await until(s => pairFlight(s)?.after)).after[0];
+    assert.equal(firstMerge.deployments[0].state, 'failed');
+    await stop(server); server = null;
+    const cache = new DatabaseSync(D + '/data/tower.db');
+    const second = {key: repo + '#42', repo, number: 42, base, sha: 'c'.repeat(40), branch: 'later', title: 'Second merge',
+      created: ago(-25 * 60), merged: ago(-50 * 60), url: 'https://github.com/x/shop/pull/42'};
+    cache.prepare('insert into pull values(?,?,?)').run(second.key, JSON.stringify(second), Date.parse(second.merged));
+    cache.close();
     server = await start(true, 51); // Both the job and PR are gone when this agent finally finishes.
     assert.deepEqual(agent(await state()).observedMerges, active.observedMerges);
+    const calendar = pairFlight(await state());
+    assert.equal(calendar.ph.at(-1)[0], Date.parse(pair.runs[0].done));
+    assert.equal(calendar.after, undefined);
+    pair.prs.push(second.key);
+    assert.equal((await report(pair))[0], 200);
+    const returned = pairFlight(await until(s => pairFlight(s)?.ph.at(-1)[0] === Date.parse(second.merged)));
+    assert.deepEqual(returned.after.map(a => a.pr).sort((a, b) => a - b), [7, 42]);
+    assert.deepEqual(returned.after.find(a => a.pr === 7).deployments, firstMerge.deployments);
+    const history = new DatabaseSync(D + '/data/tower.db', {readOnly: true});
+    try {
+      assert.deepEqual(JSON.parse(history.prepare('select json from flight where id=?').get(returned.id).json).after, returned.after);
+    } finally { history.close(); }
+    browser = await chromium.launch({executablePath: exe});
+    const view = await open(browser, 1440, errors);
+    await view.click('.after button[data-f="t13@1"]');
+    assert.match(await view.innerText('#panel .after'), /#7 .*Deployment to Preview .*failed/s);
+    assert.match(await view.innerText('#panel .after'), /#42 /);
+    if (process.env.SHOTS) await view.screenshot({path: path.join(process.env.SHOTS, 'zone-reentry.png'), fullPage: true});
+    assert.deepEqual(errors, []);
+    await browser.close(); browser = null;
+    console.log('pass Linking a second PR after 24.5 hours restores both merges and the failed deployment on screen and in storage.');
     Object.assign(agentRun, {status: 'cancelled', done: ago(-50 * 60)});
     assert.equal((await report())[0], 200);
     const paused = agent(await until(s => agent(s)?.ph.at(-1)[1] === 'stop'));
