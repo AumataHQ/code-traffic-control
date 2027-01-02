@@ -4,6 +4,21 @@ All notable changes to Code Traffic Control (CTC) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2027-01-02
+
+### Added
+
+- **Airspeed evidence and age:** Airspeed readings now carry their measurement time and basis from the reporter through the tower to the scope, flight details and departure board. The display shows each reading's age, marks only a fresh live-stream reading as **Live**, and expires stream readings after 15 seconds and other timed readings after two minutes. Future-dated and expired readings are rejected instead of being shown as current, and untimed readings from older reporters are labelled `age unknown`.
+
+### Changed
+
+- **Measured output versus approximate reply throughput:** Rates timed from measured output (the output stream, visible output, or first to last token) are shown plainly, while estimates over the last reply, recent replies or the whole turn are marked with `≈`. Verified tool and test intervals are excluded from the estimates. When a tool or test blocks output, the flight shows `0 tok/s` with that reason alongside its last timed reading and its age; waiting for a person shows `0 tok/s (waiting)`.
+- **Smoother relative plane motion:** Building planes move at a pace that follows their own airspeed reading, eased when the reading changes and scaled by screen distance, and faster planes pass slower ones through nearby lanes instead of bunching up. A plane without a usable reading uses the average pace of the measured planes for movement only, without inventing a displayed reading. The scope still keeps planes still when the device requests reduced motion.
+
+### Fixed
+
+- **Missing airspeed estimates stay missing:** A flight with no matched provider clocks and output counters, an older reporter, or an ambiguous, stale or implausible possible reading now shows **Not known** (or **No reading** when quiet) instead of a stale value or a misleading zero, and waiting and landed flights keep their explicit zero after a previous reading expires.
+
 ## [1.2.0] - 2027-01-02
 
 ### Added
@@ -79,6 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Code Traffic Control (CTC): live radar scope and wall display, split-flap departure board, callsigns, ETAs, remote answering, file collision warnings, subscription fuel gauges, and Terminal runner gate tracking.
 
+[1.3.0]: https://github.com/AumataHQ/code-traffic-control/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/AumataHQ/code-traffic-control/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/AumataHQ/code-traffic-control/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AumataHQ/code-traffic-control/compare/dea4a0c...v1.1.0

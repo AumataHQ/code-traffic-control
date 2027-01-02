@@ -24,18 +24,35 @@ const tidy = ph => ph.sort((a, b) => a[0] - b[0]).filter((p, i, a) => !i || p[1]
 const REASONS = new Set(['tests', 'tool', 'waiting', 'idle']);
 // Optional speedBasis: how a positive airspeed was measured. Only these exact strings pass; anything else is dropped while the valid speed stays.
 const BASES = new Set(['decode', 'reply', 'api', 'recent']);
-// Optional live readings, validated the same way at every boundary. Each field
-// stands alone: a bad one is dropped, never clamped, coerced or invented.
-export const cleanReadings = j => {
+const SAMPLE_BASES = new Set(['stream', 'decode', 'visible', 'reply', 'recent', 'turn']);
+const validAirspeed = speed => Number.isInteger(speed) && speed >= 0 && speed <= 100000;
+// A positive speed alongside a valid sample is its legacy mirror (possibly
+// rounded). Never let it outlive the sample as an untimed reading.
+function dropSample(f) {
+  delete f.airspeedSample;
+  if (f.airspeed > 0) { delete f.airspeed; delete f.speedBasis; }
+}
+// Malformed optional fields are dropped independently at every boundary.
+export const cleanReadings = (j, now) => {
   const o = {};
-  if (Number.isInteger(j?.airspeed) && j.airspeed >= 0 && j.airspeed <= 100000) o.airspeed = j.airspeed;
+  if (validAirspeed(j?.airspeed)) o.airspeed = j.airspeed;
   if (o.airspeed > 0 && BASES.has(j?.speedBasis)) o.speedBasis = j.speedBasis;
   if (Number.isInteger(j?.linesChanged) && j.linesChanged >= 0 && j.linesChanged <= 100000000) o.linesChanged = j.linesChanged;
   if (o.airspeed === 0 && REASONS.has(j?.speedReason)) o.speedReason = j.speedReason;
+  // The reporter timestamps the measurement end. A heartbeat never extends it.
+  const sample = j?.airspeedSample;
+  if (sample && typeof sample === 'object' && !Array.isArray(sample)) {
+    const {tps, at, basis} = sample;
+    if (Number.isFinite(tps) && tps > 0 && tps <= 3000 && SAMPLE_BASES.has(basis) &&
+        Number.isSafeInteger(at) && at > 0) {
+      if (at <= now && now - at <= (basis === 'stream' ? 15 * SEC : 2 * MIN)) o.airspeedSample = {tps, at, basis};
+      else dropSample(o);
+    }
+  }
   return o;
 };
 
-export function fromJob(job, machine, prs) {
+export function fromJob(job, machine, prs, now) {
   // its own pull requests: the ones it was seen opening, or whose branch it was seen pushing
   const heads = new Set(job.heads || []), mine = [...prs.values()].filter(p => job.prs.includes(p.key) || heads.has(p.branch) && (!job.repo || p.repo === job.repo)), out = [];
   const end = p => p.merged || p.closed ? ms(p.merged || p.closed) : Infinity;
@@ -82,17 +99,22 @@ export function fromJob(job, machine, prs) {
   // from the same job, and pull-request flights nobody reported, get none.
   const last = out.at(-1), lastRun = runs.at(-1);
   if (last && lastRun) {
-    const got = cleanReadings(job), kind = last.ph.at(-1)?.[1];
+    const got = cleanReadings(job, now), kind = last.ph.at(-1)?.[1];
+    // Waiting and landing still establish zero after a reported rate expires.
+    const reportedSpeed = validAirspeed(job.airspeed);
     if (kind === 'land') {
       // Known readings clear on landing instead of freezing at their last value.
-      if (got.airspeed !== undefined) { last.airspeed = 0; delete last.speedBasis; }
+      if (reportedSpeed) { last.airspeed = 0; delete last.speedBasis; }
       if (got.linesChanged !== undefined) last.linesChanged = 0;
     } else if (kind !== 'stop') {
       Object.assign(last, got);
       // A flight held for a person, queued, waiting on another agent, or kept
       // up only by its pull request is not producing output right now.
       const waiting = kind === 'hold' || kind === 'check' || OVER.has(lastRun.status) || lastRun.status === 'waiting' || !lastRun.started;
-      if (waiting && got.airspeed !== undefined) { last.airspeed = 0; last.speedReason = 'waiting'; delete last.speedBasis; }
+      if (waiting && reportedSpeed) { last.airspeed = 0; last.speedReason = 'waiting'; delete last.speedBasis; }
+      // A tool can block output while the previous measurement still describes this run.
+      if (got.airspeedSample && (waiting || !(got.airspeedSample.at >= ms(lastRun.started)) ||
+          (got.airspeed === 0 && got.speedReason !== 'tool' && got.speedReason !== 'tests'))) dropSample(last);
       if (!(last.airspeed > 0)) delete last.speedBasis;
     }
   }
@@ -111,7 +133,7 @@ export function fromPR(pr, now) {
 
 export function flights(reports, prs, now) {
   const out = [], owned = new Set();
-  for (const [machine, r] of Object.entries(reports)) for (const j of r?.jobs || []) for (const f of fromJob(j, machine, prs)) { f.prs?.forEach(k => owned.add(k)); out.push(f); }
+  for (const [machine, r] of Object.entries(reports)) for (const j of r?.jobs || []) for (const f of fromJob(j, machine, prs, now)) { f.prs?.forEach(k => owned.add(k)); out.push(f); }
   for (const pr of prs.values()) if (!owned.has(pr.key)) { const f = fromPR(pr, now); if (f) out.push(f); }
   for (const f of out) f.links = (f.prs || []).map(k => prs.get(k)).filter(Boolean).map(p => [p.number, p.url]);
   return out;

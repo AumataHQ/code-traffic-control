@@ -1,6 +1,12 @@
 // Synthetic airspeed and elevation estimates, drawn over a private copy of the tower. No real data, no live services.
 const {fs, chromium, exe, ok, wait, D, start, stop} = require('./kit.cjs');
-const P = 46176, U = `http://127.0.0.1:${P}/`, SHOTS = process.env.SHOTS || D;
+const freePort = () => new Promise((resolve, reject) => {
+  const server = require('node:net').createServer();
+  server.on('error', reject).listen(0, '127.0.0.1', () => {
+    const {port} = server.address(); server.close(() => resolve(port));
+  });
+});
+const SHOTS = process.env.SHOTS || D;
 const now = Date.now(), mins = m => new Date(now - m * 6e4).toISOString();
 const flight = (i, state, more = {}) => ({id: 'i' + i, cs: 'GH ' + (100 + i), n: 'Job ' + i, title: 'Job ' + i, on: 'Studio', by: 'Gemini 4 Neon', c: '#27cfb8', project: 'P', repo: 'acme/shop', app: 'codex', via: 't3', url: 'https://app.t3.codes/threads/x/' + i, ask: null, prs: [],
   runs: [{n: 1, status: 'running', asked: mins(10), started: mins(10), done: null, model: 'gemini-4-neon'}],
@@ -8,11 +14,13 @@ const flight = (i, state, more = {}) => ({id: 'i' + i, cs: 'GH ' + (100 + i), n:
     ...(state === 'hold' ? [[now - 2000, 'hold', 'Stopped to ask you']] : [])], ...more});
 const report = jobs => ({v: 1, ok: true, jobs});
 (async () => {
+  const P = await freePort(), U = `http://127.0.0.1:${P}/`;
   const s = await start(P, 'instruments'), b = await chromium.launch({executablePath: exe});
   const errors = [], shot = (p, name) => p.screenshot({path: `${SHOTS}/instruments-${name}.png`});
   const open = async (w, h, o = {}) => {
     const c = await b.newContext({viewport: {width: w, height: h}, reducedMotion: 'reduce', hasTouch: !!o.touch});
     const p = await c.newPage(); p.setDefaultTimeout(7000);
+    if (o.time) await p.clock.setFixedTime(o.time);
     await p.route('**/*', r => r.request().url().startsWith(U) ? r.continue() : r.fulfill({status: 204, body: ''}));
     p.on('pageerror', e => errors.push(e.message));
     const state = {view: o.fx || {now: Date.now(), all: true, fields: {}, flights: []}};
@@ -21,14 +29,17 @@ const report = jobs => ({v: 1, ok: true, jobs});
     await p.route(U + '*', async r => {
       const q = r.request(), path = new URL(q.url()).pathname;
       if (path === '/live') {
-        const body = `retry: 600000\ndata: ${JSON.stringify({...state.view, now: Date.now(), all: true, flights: withFields(state.view.flights)})}\n\n`;
+        const body = `retry: 600000\ndata: ${JSON.stringify({...state.view, now: o.time || Date.now(), all: true, flights: withFields(state.view.flights)})}\n\n`;
         return r.fulfill({status: 200, contentType: 'text/event-stream', headers: {'cache-control': 'no-cache'}, body});
       }
       return r.continue();
     });
     await p.addInitScript(() => {
-      const raf = window.requestAnimationFrame.bind(window);
-      window.requestAnimationFrame = f => raf(f);
+      // The one-event fixture ends immediately. Keep its connection open
+      // from the page's perspective until a test explicitly drops it.
+      window.EventSource = class extends EventSource {
+        constructor(url) { super(url); this.addEventListener('error', event => event.stopImmediatePropagation()); }
+      };
       const ctx = CanvasRenderingContext2D.prototype, fill = ctx.fillText; window.frameWords = [];
       ctx.fillText = function (...a) {
         if (this.canvas.id === 'cv' && this.textAlign !== 'center' && typeof a[0] === 'string') window.frameWords.push({text: a[0], x: a[1], y: a[2], align: this.textAlign, font: this.font, alpha: this.globalAlpha});
@@ -67,10 +78,95 @@ const report = jobs => ({v: 1, ok: true, jobs});
       f8 = flight(8, 'air', {airspeed: 0, speedReason: 'tool'}), f9 = flight(9, 'air', {airspeed: 0});
     const base = [f1, f2, f3, f5, old];
 
+    // These readings come straight from the wire fixture. Only the measurement
+    // carries an age. A fresh machine report must not make it new again.
+    const measured = (i, name, basis, tps, age, extra = {}) => flight(i, 'air', {
+      n: name, p: 'acme/shop', airspeedSample: {basis, tps, at: now - age}, ...extra,
+    });
+    const samples = [
+      measured(10, 'Update checkout totals', 'stream', 96, 2000, {airspeed: 12, linesChanged: 21}),
+      measured(11, 'Simplify receipt emails', 'visible', 48.5, 23000),
+      measured(12, 'Index product names', 'reply', 32, 34000),
+      measured(13, 'Test the shipping form', 'decode', 64, 4000, {airspeed: 0, speedReason: 'tool'}),
+      measured(14, 'Check stock levels', 'recent', 15, 67000, {airspeed: 15}),
+      measured(15, 'Refresh the order history', 'turn', 25, 20000),
+      flight(16, 'air', {n: 'Review cart changes', p: 'acme/shop'}),
+    ];
+    const source = heard => ({machines: [{name: 'Studio', ok: true, heard}], github: {ok: true}});
+    const fx = {flights: samples, ...source(now)};
+    const live = await open(1440, 900, {fx, time: now});
+    const speed = p => p.locator('#panel .ai').innerText();
+    const advance = async (p, ms) => { await p.clock.setFixedTime(now + ms); await read(p); };
+    const board = async p => { await p.getByRole('link', {name: 'Board', exact: true}).click(); await p.locator('#rows tr').first().waitFor(); };
+    const row = (p, id) => p.locator('#rows tr[data-f="i' + id + '"]');
+    const labels = await texts(live);
+    ok('radar distinguishes live, measured and estimated output with age', labels.includes('96 tok/s · Live · 210 ft') &&
+      labels.includes('48.5 tok/s · 23s ago') && labels.includes('≈32 tok/s · 34s ago'), [...new Set(labels)].join(' | '));
+    await shot(live, 'samples');
+    const clickPlane = async (p, id) => {
+      const xy = await p.evaluate(id => {
+        const o = tower.planes().find(o => o.id === id), r = document.querySelector('#cv').getBoundingClientRect();
+        return [r.left + o.x, r.top + o.y];
+      }, 'i' + id);
+      await p.mouse.click(...xy);
+    };
+    await clickPlane(live, 10);
+    ok('pointer opens the live reading instead of the legacy number', /96 tok\/s · Live/.test(await speed(live)) && !(await speed(live)).includes('12 tok/s'));
+    await shot(live, 'live-detail');
+    await advance(live, 13000);
+    ok('a stream remains live at exactly 15 seconds', (await speed(live)).includes('Live'));
+    await advance(live, 13001);
+    ok('a stream expires locally after 15 seconds without reviving a positive legacy speed', (await speed(live)) === 'Not known');
+    await live.keyboard.press('Escape'); await board(live);
+    const status = await live.locator('.board-speed').allInnerTexts();
+    ok('the Board has one reading per job, preserves tools and leaves absent data empty',
+      status[0] === '' && status[3] === 'Running a tool · 64 tok/s · 17s ago' && status[4] === '≈15 tok/s · 80s ago' &&
+      status[5] === '≈25 tok/s · 33s ago' && status[6] === '' && status.every(x => !x.includes('Live')), status.join(' | '));
+    await shot(live, 'board');
+    await row(live, 13).locator('button').focus(); await live.keyboard.press('Enter');
+    ok('keyboard opens the tool state with the last completed decode, never live', /Running a tool\s+Last reading 64 tok\/s · 17s ago\. Timed from first to last token\./.test(await speed(live)));
+    await shot(live, 'tool-detail');
+    for (const [i, text] of [[11, 'Timed visible output.'], [12, 'Estimated over the last reply.'], [14, 'Estimated from recent replies.'], [15, 'Estimated over the whole turn.'], [16, 'Not known']]) {
+      await detail(live, 'i' + i);
+      const d = await speed(live);
+      ok('detail names the basis for ' + i, d.includes(text) && !d.includes('Live') && d.includes('≈') === [12, 14, 15].includes(i), d);
+    }
+    await advance(live, 45000); await detail(live, 'i11');
+    ok('a source at 45 seconds still has a reading', (await speed(live)).includes('48.5 tok/s'));
+    await advance(live, 45001);
+    ok('the source cutoff hides the detail without a new message', (await speed(live)).startsWith('No reading'));
+    await board(live);
+    ok('quiet sources leave no readings on the Board', (await live.locator('.board-speed').allInnerTexts()).every(x => !x));
+    await live.evaluate(m => tower.take({now: Date.now(), ...m}), source(now + 45001));
+    await advance(live, 53000);
+    ok('a fresh heartbeat preserves the true sample age through 120s', (await row(live, 14).innerText()).includes('≈15 tok/s · 120s ago'));
+    await advance(live, 53001);
+    ok('after 120s the timed sample and its legacy mirror vanish without a new response', !(await row(live, 14).innerText()).includes('tok/s'));
+    const bad = [{tps: 0}, {tps: '10'}, {tps: 3001}, {basis: 'toString'}, {basis: ['stream']}, {at: now + .5}, {at: now + 60000}, {at: now - 121000}];
+    const invalid = bad.map((fields, i) => flight(40 + i, 'air', {airspeedSample: {...samples[0].airspeedSample, ...fields}}));
+    await live.set({now: now + 53001, flights: invalid, ...source(now + 53001)});
+    ok('malformed, future and expired samples never produce Board numbers', (await live.locator('.board-speed').allInnerTexts()).every(x => !x));
+    await live.close();
+    for (const width of [320, 390]) {
+      const p = await open(width, width === 390 ? 844 : 640, {touch: true, fx, time: now});
+      const fits = () => p.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+      await shot(p, 'samples-' + width);
+      await board(p);
+      ok('phone ' + width + ' shows actual speeds on the Board', await fits() && (await row(p, 13).innerText()).includes('Running a tool · 64 tok/s · 4s ago'));
+      await shot(p, 'board-' + width);
+      await row(p, 13).locator('button').tap();
+      ok('phone ' + width + ' opens the tool reading by touch', await fits() && (await speed(p)).includes('Last reading 64 tok/s · 4s ago'));
+      await shot(p, 'tool-detail-' + width);
+      await p.reload(); await p.waitForFunction(() => window.tower?.F.length === 7);
+      await board(p);
+      ok('phone ' + width + ' reload restores the measured values and keeps unknowns empty', (await row(p, 11).innerText()).includes('48.5 tok/s · 23s ago') && !(await row(p, 16).innerText()).includes('tok/s'));
+      await p.close();
+    }
+
     // Desktop: the second line on the radar label, under the callsign.
     const desk = await open(1440, 900, {fx: {fields: fieldsFor(base), flights: base}});
     await wait(400); let w = await texts(desk);
-    ok('desktop radar label shows speed and height under the callsign', w.includes('62 tok/s · 4,200 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
+    ok('desktop radar label shows speed and height under the callsign', w.includes('≈62 tok/s · age N/A · 4,200 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
     {
       // The instrument sits on the line under the callsign, inside the same tag's collision box.
       const rows = await desk.evaluate(async () => {
@@ -109,7 +205,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
       ok('the no-ETA tag uses its own callsign and its instrument stays inside its collision box', check.ok && Array.isArray(placed) && placed[0] !== undefined && Math.abs(check.left + check.iw - (placed[2] - 7)) < 1 && check.inst - 7 >= placed[1] && check.inst + 7 <= placed[3] && Math.abs(placed[3] - placed[1] - 13 * 1.24 * 2) < 0.2, JSON.stringify({check, placed}));
     }
     ok('zero speed shows 0 tok/s; a reported zero height is 0 ft, and 31 lines is 310 ft', w.includes('0 tok/s · 0 ft') && w.includes('0 tok/s · 310 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
-    ok('only known values show; unknown height is not drawn', w.includes('18 tok/s') && w.includes('0 tok/s · 0 ft') && w.includes('0 tok/s · 310 ft') && w.every(t => !/(?:^| · )0 ft$/.test(t) || t === '0 tok/s · 0 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
+    ok('only known values show; unknown height is not drawn', w.includes('≈18 tok/s · age N/A') && w.includes('0 tok/s · 0 ft') && w.includes('0 tok/s · 310 ft') && w.every(t => !/(?:^| · )0 ft$/.test(t) || t === '0 tok/s · 0 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
     {
       const oldOnly = await open(1440, 900, {fx: {fields: {}, flights: [old]}});
       const ow = await texts(oldOnly);
@@ -132,11 +228,11 @@ const report = jobs => ({v: 1, ok: true, jobs});
 
     // Detail on desktop.
     let d = await detail(desk, 'i1');
-    ok('detail shows Airspeed and Elevation in plain terms', /Airspeed\s*62 tok\/s\s*Estimated from recent replies\./.test(d) && /Elevation\s*4,200 ft\s*420 lines changed at 10 feet per line\./.test(d) && !/progress|branch size|Branch size/i.test(d), d.slice(0, 500));
+    ok('detail shows Airspeed and Elevation in plain terms', /Airspeed\s*≈62 tok\/s\s*Estimated from recent replies\./.test(d) && /Elevation\s*4,200 ft\s*420 lines changed at 10 feet per line\./.test(d) && !/progress|branch size|Branch size/i.test(d), d.slice(0, 500));
     d = await detail(desk, 'i2');
     ok('detail explains a zero speed reason without a measurement explanation', /Airspeed\s*0 tok\/s \(running tests\)\s*Elevation/.test(d) && !/Estimated|Measured|Reported/.test(d) && d.match(/running tests/g).length === 1 && /Elevation\s*0 ft\s*0 lines changed at 10 feet per line\./.test(d), d.slice(0, 500));
     d = await detail(desk, 'i3');
-    ok('partial data: speed shown, unknown height says Not known', /Airspeed\s*18 tok\/s\s*Estimated from recent replies\./.test(d) && /Elevation\s*Not known/.test(d) && !/0 ft/.test(d), d.slice(0, 500));
+    ok('partial data: speed shown, unknown height says Not known', /Airspeed\s*≈18 tok\/s\s*Estimated from recent replies\./.test(d) && /Elevation\s*Not known/.test(d) && !/0 ft/.test(d), d.slice(0, 500));
     d = await detail(desk, 'i7');
     ok('old reporters say Not known for both, never zero, with no measurement explanation', /Airspeed\s*Not known\s*Elevation/.test(d) && !/Estimated|Measured|Reported/.test(d) && /Elevation\s*Not known/.test(d) && !/0 tok\/s|0 ft/.test(d), d.slice(0, 500));
     d = await detail(desk, 'i5');
@@ -154,16 +250,16 @@ const report = jobs => ({v: 1, ok: true, jobs});
 
     // Speed basis: a plain compact note in flight details only, never on the radar label or for zero, wait, stale, landing or unknown.
     {
-      const NOTES = {decode: 'Measured from the live output stream.', reply: 'Measured from the last reply.', api: 'Reported API time.', recent: 'Estimated from recent replies.'};
+      const NOTES = {decode: 'Measured from the output stream.', reply: 'Estimated over the last reply.', api: 'Reported API time.', recent: 'Estimated from recent replies.'};
       const notes = d => d.slice(d.indexOf('Airspeed'), d.indexOf('Elevation')).replace(/\s+/g, ' ').trim();
       const basisList = ['decode', 'reply', 'api', 'recent'].map((speedBasis, i) => flight(300 + i, 'air', {airspeed: 40 + i, linesChanged: 10 + i, speedBasis}));
       const bp = await open(1440, 900, {fx: {fields: fieldsFor(basisList), flights: basisList}});
       const bw = [...new Set(await texts(bp))];
-      ok('speed basis is not added to radar labels', basisList.every((f, i) => bw.includes(`${40 + i} tok/s · ${100 + i * 10} ft`)) && !bw.some(t => /Measured|Reported|stream|reply reader|last reply/.test(t)) && bw.filter(t => /tok\/s/.test(t)).length === 4, bw.filter(x => /tok/.test(x)).join(' | '));
+      ok('speed basis is not added to radar labels', basisList.every((f, i) => bw.includes(`${i % 2 ? '≈' : ''}${40 + i} tok/s · age N/A · ${100 + i * 10} ft`)) && !bw.some(t => /Measured|Reported|stream|reply reader|last reply/.test(t)) && bw.filter(t => /tok\/s/.test(t)).length === 4, bw.filter(x => /tok/.test(x)).join(' | '));
       for (const [i, speedBasis] of ['decode', 'reply', 'api', 'recent'].entries()) {
         const bd = await detail(bp, 'i' + (300 + i));
         const show = notes(bd);
-        ok(`detail explains speed basis ${speedBasis} in plain words, once`, show === `Airspeed ${40 + i} tok/s ${NOTES[speedBasis]}`, show);
+        ok(`detail explains speed basis ${speedBasis} in plain words, once`, show === `Airspeed ${i % 2 ? '≈' : ''}${40 + i} tok/s ${NOTES[speedBasis]} Age unknown.`, show);
       }
       const zeroBasis = flight(310, 'air', {airspeed: 0, speedReason: 'idle', speedBasis: 'decode'});
       const waitBasis = flight(311, 'hold', {airspeed: 0, speedReason: 'waiting', speedBasis: 'api'});
@@ -176,7 +272,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
       show = notes(await detail(bp, 'i311'));
       ok('waiting keeps its reason and has no measurement explanation', show === 'Airspeed 0 tok/s (waiting)' && !/Estimated|Measured|Reported/.test(show), show);
       show = notes(await detail(bp, 'i312'));
-      ok('an unknown basis string is ignored, never echoed, and falls back to the plain note', show === 'Airspeed 50 tok/s Estimated from recent replies.' && !/toString/.test(show), show);
+      ok('an unknown basis string is ignored, never echoed, and falls back to the plain note', show === 'Airspeed ≈50 tok/s Estimated from recent replies. Age unknown.' && !/toString/.test(show), show);
       await bp.set({fields: {i313: {airspeed: 60, linesChanged: 20, speedBasis: 'decode', stale: true}}, flights: [staleBasis]});
       show = notes(await detail(bp, 'i313'));
       ok('a quiet plane shows the stale warning and no measurement explanation', show === 'Airspeed No reading Quiet, may be out of date.' && !/Estimated|Measured|Reported/.test(show), show);
@@ -193,7 +289,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
       const d3 = notes(await detail(bp, 'i320'));
       await all(bp, [{...sameSpeed, speedBasis: 'recent'}]);
       const d4 = notes(await detail(bp, 'i320'));
-      ok('changing only the speed basis repaints the detail with the new note', d1 === 'Airspeed 64 tok/s Measured from the live output stream.' && d2 === 'Airspeed 64 tok/s Reported API time.' && d3 === d2 && d4 === 'Airspeed 64 tok/s Estimated from recent replies.', [d1, d2, d3, d4].join(' | '));
+      ok('changing only the speed basis repaints the detail with the new note', d1 === 'Airspeed 64 tok/s Measured from the output stream. Age unknown.' && d2 === 'Airspeed 64 tok/s Reported API time. Age unknown.' && d3 === d2 && d4 === 'Airspeed ≈64 tok/s Estimated from recent replies. Age unknown.', [d1, d2, d3, d4].join(' | '));
       await bp.close();
     }
     ok('no page errors on desktop', !errors.length, errors.join());
@@ -203,7 +299,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
     await desk.evaluate(() => tower.choose({k: 'home'}));
     await all(desk, liveList); await wait(250);
     w = await texts(desk);
-    ok('live updates repaint the radar tag', w.includes('75 tok/s · 120 ft') && w.includes('33 tok/s · 90 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
+    ok('live updates repaint the radar tag', w.includes('≈75 tok/s · age N/A · 120 ft') && w.includes('≈33 tok/s · age N/A · 90 ft'), w.filter(x => /tok|ft/.test(x)).join(' | '));
     d = await detail(desk, 'i1');
     ok('live updates repaint the detail', /75 tok\/s/.test(d) && /120 ft/.test(d) && /12 lines changed at 10 feet per line\./.test(d), d.slice(0, 400));
     await desk.evaluate(() => tower.choose({k: 'home'}));
@@ -262,10 +358,10 @@ const report = jobs => ({v: 1, ok: true, jobs});
     const second = await detail(desk, 'i1');
     await all(desk, [{...f1, airspeed: 12, linesChanged: 3, speedBasis: 'decode'}]);
     const withBasis = await detail(desk, 'i1');
-    ok('a legacy positive reading without basis keeps the plain estimate note, and adding a basis updates it', /Airspeed\s*12 tok\/s\s*Estimated from recent replies\./.test(second) && /Airspeed\s*12 tok\/s\s*Measured from the live output stream\./.test(withBasis), withBasis.slice(0, 300));
+    ok('a legacy positive reading without basis keeps the plain estimate note, and adding a basis updates it', /Airspeed\s*≈12 tok\/s\s*Estimated from recent replies\./.test(second) && /Airspeed\s*12 tok\/s\s*Measured from the output stream\./.test(withBasis), withBasis.slice(0, 300));
     const inst = d => d.slice(d.indexOf('Airspeed'), d.indexOf('Machine')).replace(/\s+/g, ' ').trim();
     const firstInst = inst(first), secondInst = inst(second);
-    ok('changing 1 tok/s and 23 lines to 12 tok/s and 3 lines repaints the detail', /^Airspeed 1 tok\/s .*Elevation 230 ft 23 lines changed at 10 feet per line\.$/.test(firstInst) && /^Airspeed 12 tok\/s .*Elevation 30 ft 3 lines changed at 10 feet per line\.$/.test(secondInst) && !/23 lines|230 ft|1 tok\/s/.test(secondInst), [firstInst, secondInst].join(' ## '));
+    ok('changing 1 tok/s and 23 lines to 12 tok/s and 3 lines repaints the detail', /^Airspeed ≈1 tok\/s .*Elevation 230 ft 23 lines changed at 10 feet per line\.$/.test(firstInst) && /^Airspeed ≈12 tok\/s .*Elevation 30 ft 3 lines changed at 10 feet per line\.$/.test(secondInst) && !/23 lines|230 ft|1 tok\/s/.test(secondInst), [firstInst, secondInst].join(' ## '));
     ok('no page errors after live states', !errors.length, errors.join());
     await desk.close();
 
@@ -275,7 +371,12 @@ const report = jobs => ({v: 1, ok: true, jobs});
     w = await texts(crowded);
     ok('a crowded scope drops the instrument line', !w.some(t => /tok\/s|\bft\b/.test(t)), w.filter(x => /tok|ft/.test(x)).slice(0, 4).join(' | '));
     ok('crowded scope does not overflow', await crowded.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await shot(crowded, 'crowded'); await crowded.close();
+    await shot(crowded, 'crowded');
+    await board(crowded);
+    ok('crowded flights keep legacy speeds accessible on the Board', (await row(crowded, 129).innerText()).includes('≈79 tok/s · age unknown'));
+    await row(crowded, 129).locator('button').click();
+    ok('a crowded Board opens the selected reading', (await speed(crowded)).includes('≈79 tok/s'));
+    await crowded.close();
 
     // Phones: no extra radar tag text; a tap opens the same detail as desktop.
     for (const [w, h] of [[320, 640], [390, 844]]) {
@@ -294,7 +395,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
     {
       const narrowDesk = await open(1280, 720, {fx: {fields: fieldsFor(base), flights: base}});
       const w = await texts(narrowDesk);
-      ok('desktop at 1280 still shows the instrument line without overflow', w.includes('62 tok/s · 4,200 ft') && await narrowDesk.evaluate(() => document.documentElement.scrollWidth <= innerWidth), w.filter(x => /tok|ft/.test(x)).join(' | '));
+      ok('desktop at 1280 still shows the instrument line without overflow', w.includes('≈62 tok/s · age N/A · 4,200 ft') && await narrowDesk.evaluate(() => document.documentElement.scrollWidth <= innerWidth), w.filter(x => /tok|ft/.test(x)).join(' | '));
       await shot(narrowDesk, 'desktop-1280'); await narrowDesk.close();
     }
     // Dense on a wide screen (16 in the air, the most that still get names): instruments stay clear of each other or are left off.
@@ -319,12 +420,12 @@ const report = jobs => ({v: 1, ok: true, jobs});
     {
       const baseF = {...f1, due: now + 6e5, first: now + 9e5};
       const ep = await open(1440, 900, {fx: {fields: fieldsFor([baseF]), flights: [baseF]}});
-      let t0 = await texts(ep); const before = t0.some(x => /62 tok\/s · 4,200 ft/.test(x));
+      let t0 = await texts(ep); const before = t0.includes('≈62 tok/s · age N/A · 4,200 ft');
       await all(ep, [{...baseF, late: now - 1e5}]);
       t0 = await texts(ep); const lateOff = !t0.some(x => /tok\/s/.test(x));
       const tagInfo = await ep.evaluate(() => document.querySelector('.pl[data-f="i1"] .tag').innerText);
       await all(ep, [baseF]);
-      t0 = await texts(ep); const back = t0.some(x => /62 tok\/s · 4,200 ft/.test(x));
+      t0 = await texts(ep); const back = t0.includes('≈62 tok/s · age N/A · 4,200 ft');
       ok('a late alert removes the instruments line and restores it when the alert clears', before && lateOff && /Late/.test(tagInfo) && back, JSON.stringify({before, lateOff, back, tagInfo}));
       // Two agents on the same file turn the line off without touching either reading. The tower sends the clash in the event.
       const g1 = {...baseF}, g2 = {...flight(2, 'air', {airspeed: 30, linesChanged: 10})};
@@ -333,7 +434,7 @@ const report = jobs => ({v: 1, ok: true, jobs});
       const t1 = await texts(ep), tags1 = await ep.evaluate(() => [...document.querySelectorAll('.pl .tag')].filter(e => e.innerText).map(e => e.innerText));
       await ep.set({fields: fieldsFor([g1, g2]), flights: [g1, g2], clashes: []});
       const t2 = await texts(ep);
-      ok('a same-file warning removes the instruments line and clears when the clash clears', !t1.some(x => /tok\/s/.test(x)) && tags1.some(x => /Same file/.test(x)) && t2.some(x => /62 tok\/s · 4,200 ft/.test(x)), JSON.stringify({t1: [...new Set(t1)], tags1, t2: [...new Set(t2)]}));
+      ok('a same-file warning removes the instruments line and clears when the clash clears', !t1.some(x => /tok\/s/.test(x)) && tags1.some(x => /Same file/.test(x)) && t2.includes('≈62 tok/s · age N/A · 4,200 ft'), JSON.stringify({t1: [...new Set(t1)], tags1, t2: [...new Set(t2)]}));
       await ep.close();
     }
     ok('no page errors in any view', !errors.length, errors.join());

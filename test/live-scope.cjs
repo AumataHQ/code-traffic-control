@@ -2,12 +2,47 @@
 const {fs, chromium, exe, ok, wait, D, start, stop} = require('./kit.cjs');
 (async () => {
   const P = 4510 + Math.floor(Math.random() * 9), s = await start(P, 'scope'), b = await chromium.launch({executablePath: exe}), M = 6e4, T = (p, q) => p.textContent(q);
-  const open = async (w, h, o = {}) => { const p = await (await b.newContext({viewport: {width: w, height: h}, reducedMotion: o.calm ? 'reduce' : 'no-preference'})).newPage(); p.logs = []; p.on('pageerror', e => p.logs.push(e.message)); await p.goto(`http://127.0.0.1:${P}/${o.hash || ''}`); await wait(700); return p; };
+  const open = async (w, h, o = {}) => { const p = await (await b.newContext({viewport: {width: w, height: h}, hasTouch: !!o.touch, reducedMotion: o.calm ? 'reduce' : 'no-preference'})).newPage(); p.logs = []; p.on('pageerror', e => p.logs.push(e.message)); await p.goto(`http://127.0.0.1:${P}/${o.hash || ''}`); await wait(700); return p; };
   const F = (i, stage, o = {}) => { const now = Date.now(); return {id: 'f' + i, cs: 'ZZ ' + (100 + i), p: 'x/' + i % 4, n: 'Job ' + i, by: 'A', on: 'Studio', c: ['#7cc7ff', '#ff7ac6', '#27cfb8', '#b8ec5e'][i % 4], due: now + 12.5 * M, first: now + 12.5 * M, late: now + 90 * M, ph: [[now - 10 * M, 'air', 'Took off'], ...(stage === 'air' ? [] : [[now - 5 * M, stage, 'x']])], ...o}; };
   const send = (p, flights) => p.evaluate(f => tower.take({now: Date.now(), flights: f}), flights), mix = (n, o) => Array.from({length: n}, (_, i) => F(i, ['air', 'line', 'check'][i % 3], o)), late = {due: Date.now() - 30 * M, first: Date.now() - 60 * M, late: Date.now() - 45 * M};
   // a tag can't hide another plane, and labels stay off the tags
   const covered = p => p.evaluate(() => { const c = document.querySelector('#cv').getBoundingClientRect(), l = tower.planes(), m = 5 * tower.size, tags = [...document.querySelectorAll('.pl')].filter(e => e.style.display !== 'none' && e.firstChild.textContent).map(e => [e.dataset.f, e.firstChild.getBoundingClientRect()]); return [tags.length, tags.filter(([id, r]) => l.some(o => { const x = c.left + o.x, y = c.top + o.y; return o.id !== id && x > r.left - m && x < r.right + m && y > r.top - m && y < r.bottom + m; })).length, tags.filter(([, r]) => l.some(o => o.name && c.left + o.name[0] < r.right - 2 && c.left + o.name[2] > r.left + 2 && c.top + o.name[1] < r.bottom - 2 && c.top + o.name[3] > r.top + 2)).length, tags.filter(([, r]) => r.left < 0 || r.right > innerWidth).length]; });
   await Promise.all([
+    // With reduced motion there is no next animation step to separate survivors
+    // when the waiting or checks ring loses its extra lanes.
+    ...[[1440, 900], [390, 844]].map(async ([w, h]) => {
+      const p = await open(w, h, {calm: true, touch: w === 390});
+      const snapshot = flights => p.evaluate(flights => tower.take({now: Date.now(), all: true, flights}), flights);
+      const read = () => p.evaluate(() => {
+        const planes = tower.planes(), [a, b] = planes;
+        return {count: planes.length, overlaps: tower.overlaps().length, threshold: 19 * tower.size,
+          gap: Math.hypot(a.x - b.x, a.y - b.y), pair: [a, b].map(o => [o.id, o.x, o.y])};
+      });
+      for (const stage of ['line', 'check']) {
+        const flights = Array.from({length: 100}, (_, i) => F(i, stage, {p: 'acme/app', first: null, due: null, late: null}));
+        await snapshot(flights);
+        const crowded = await read();
+        ok(`${stage} at ${w} starts with 100 separate planes`, crowded.count === 100 && !crowded.overlaps, JSON.stringify(crowded));
+        await snapshot(flights.slice(0, 2));
+        const two = await read();
+        await wait(1500);
+        const held = await read();
+        ok(`${stage} at ${w} separates the first two immediately and after 1.5s`,
+          two.count === 2 && !two.overlaps && !held.overlaps && held.gap >= held.threshold, JSON.stringify({two, held}));
+        if (process.env.SHOTS) await p.screenshot({path: `${process.env.SHOTS}/static-${stage}-${w}.png`});
+        const [, x, y] = held.pair[1], box = await p.locator('#cv').boundingBox();
+        if (w === 390) await p.touchscreen.tap(box.x + x, box.y + y);
+        else await p.mouse.click(box.x + x, box.y + y);
+        await p.evaluate(() => tower.take({now: Date.now()}));
+        await snapshot(flights.slice(0, 2));
+        const selected = await p.evaluate(() => tower.sel.id);
+        ok(`${stage} at ${w} stays still and keeps the selected flight across heartbeats`,
+          selected === flights[1].id && JSON.stringify(two.pair) === JSON.stringify((await read()).pair), selected);
+        await p.keyboard.press('Escape');
+      }
+      ok(`no page errors in reduced motion at ${w}`, !p.logs.length, p.logs.join());
+      await p.close();
+    }),
     ...[[1440, 900], [390, 844], [1000, 760]].map(async ([w, h]) => { const p = await open(w, h); await send(p, [...mix(7), F(7, 'air', late), F(8, 'line', late)]); await wait(1500); let hid = 0, on = 0, out = 0, least = 9; for (let i = 0; i < 16; i++) { await wait(300); const r = await covered(p); least = Math.min(least, r[0]); hid += r[1]; on += r[2]; out += r[3]; } ok(`tags stay clear of planes and labels at ${w}`, least === 2 && hid <= 2 && on <= 2 && !out, [least, hid, on, out].join()); ok(`no page errors at ${w}`, !p.logs.length, p.logs.join()); await p.close(); }),
     (async () => { // a landing, and a takeoff
       const p = await open(1440, 900); await send(p, mix(6)); await wait(1200); const sw = await p.evaluate(() => tower.sweep); await wait(300); ok('the sweep goes round', await p.evaluate(() => tower.sweep) !== sw); const tall = new Set(); for (let i = 0; i < 8; i++) { tall.add(await p.evaluate(() => document.documentElement.scrollHeight)); await wait(400); } ok('and doesn’t stretch the page as it turns', tall.size === 1, [...tall].join());
