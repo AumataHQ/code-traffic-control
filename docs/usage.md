@@ -2,7 +2,52 @@
 
 The usage meter shows what a full bar of a subscription is worth, going by API list prices. If $500 of tokens moves the bar 20 points, a full bar is worth $2,500. That's what the same tokens would cost through the API, without [charges that ChatGPT plans don't have](#what-chatgpt-charges-differently). It isn't a bill or a credit balance.
 
-All numbers on this page are made up.
+The dollar amounts in the examples are illustrative.
+
+## Install the collector
+
+The [tower and Linux reporters](../README.md#set-it-up) show flights and fuel levels. For usage estimates, install the collector separately on each computer that runs Claude Code or Codex. Use the same user account as the agent, with curl and Python 3.9 or newer.
+
+A machine already in `machines` can send usage. For a usage-only Linux host or Mac, add a top-level entry like this to the tower's `~/.config/meistermoto/config.json`. Substitute the device's Tailscale address and preserve any existing entries.
+
+```json
+{"meters": {"my-mac": {"name": "My Mac", "ips": ["DEVICE_TAILSCALE_IP"]}}}
+```
+
+Restart the tower with `systemctl --user restart meistermoto` after editing. A meter entry alone grants no viewing, answering or flight reporting rights.
+
+On each collector host, replace `TOWER` with the trusted tower address and use its configured port. For a local-only tower use `127.0.0.1`. Run the same command again to update after checking [account IDs](#account-ids-and-upgrading).
+
+```sh
+curl -fsS http://TOWER:4320/install-usage | sh
+```
+
+Look for `CTC usage collector installed.` Check `systemctl --user status meistermoto-usage` on Linux or `launchctl print "gui/$(id -u)/meistermoto-usage"` on macOS. If an update reports that both versions were offline, restore connectivity and rerun the installer to verify delivery. Estimates need enough use to measure a change in the limit.
+
+## Remove the collector
+
+Pause agent work and leave the tower and collector running. With the SQLite CLI installed, check all three queues. Wait for a result of `0` before stopping the service. If the query fails or the queues stay full, keep the database and check connectivity.
+
+```sh
+sqlite3 -readonly ~/.local/share/meistermoto-usage/usage.db 'select (select count(*) from outbox)+(select count(*) from pending)+(select count(*) from opening)'
+```
+
+On Linux, run these commands.
+
+```sh
+systemctl --user disable --now meistermoto-usage
+rm ~/.config/systemd/user/meistermoto-usage.service
+systemctl --user daemon-reload
+```
+
+On macOS, run these commands instead.
+
+```sh
+launchctl bootout "gui/$(id -u)/meistermoto-usage"
+rm ~/Library/LaunchAgents/meistermoto-usage.plist
+```
+
+Keep `~/.local/share/meistermoto-usage` if you need local history or the reporter still uses its account aliases. Deleting it removes the local database, log positions and any alias file there. It leaves the tower's copy intact. Remove retired devices from `meters` and restart the tower.
 
 ## Where you see it
 

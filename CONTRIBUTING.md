@@ -2,6 +2,19 @@
 
 Thanks for helping improve Code Traffic Control. CTC is maintained in [AumataHQ/code-traffic-control](https://github.com/AumataHQ/code-traffic-control).
 
+Follow the [code of conduct](CODE_OF_CONDUCT.md) in all project spaces.
+
+## Find the right reviewer
+
+AumataHQ maintains CTC. Name the affected area and paths in your pull request. Check recent merged changes to those paths for active reviewers. If ownership is unclear, ask repository maintainers to route the change in the pull request.
+
+- For tower, access or storage changes, include the server and data paths involved.
+- For reporter, collector or setup changes, name the affected host roles and platforms.
+- For the page and documentation, identify the view or command and the implementation it describes.
+- For CI or release changes, involve a maintainer familiar with the affected workflow and its permissions.
+
+For changes spanning areas, cover both sides of each interface. Past authorship alone grants no merge rights. Follow the [independent review procedure](CODE_QUALITY.md#independent-review-evidence) for sensitive changes.
+
 ## Before you start
 
 - Check existing issues and pull requests before opening a new one.
@@ -11,7 +24,7 @@ Thanks for helping improve Code Traffic Control. CTC is maintained in [AumataHQ/
 
 ## Running tests and quality checks
 
-Use Node 22.13 or newer and Python 3. Run commands from the repository root.
+Use Node 22.13 or newer and Python 3.9 or newer. Run commands from the repository root.
 
 ```sh
 npm test

@@ -37,7 +37,7 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: |
-          python3 -m pip install --disable-pip-version-check --no-input ruff==0.17.8
+          python3 -m pip install --disable-pip-version-check --no-input -r .github/requirements.txt
           npm ci --ignore-scripts --no-audit --no-fund
           ruff --version
       - name: Lint
@@ -83,6 +83,28 @@ jobs:
       - name: Run synthetic reporter and replay history
         run: python3 .github/scripts/test-history.py
 
+  smoke:
+    name: Minimum runtime smoke (Node 22.13, Python 3.9)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.0"
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - name: Exercise the tower and SQLite
+        run: node --test test/history.test.js
+      - name: Run synthetic reporter and replay history
+        run: python3 .github/scripts/test-history.py
+
   page:
     name: Page tests
     runs-on: ubuntu-24.04
@@ -107,7 +129,7 @@ jobs:
   quality-gate:
     name: Quality gate
     if: always()
-    needs: [lint, dependency-review, test, page]
+    needs: [lint, dependency-review, test, smoke, page]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -122,6 +144,7 @@ jobs:
             lint: ['success'],
             'dependency-review': process.env.EVENT_NAME === 'pull_request' ? ['success'] : ['skipped'],
             test: ['success'],
+            smoke: ['success'],
             page: ['success'],
           };
           let failed = Object.keys(needs).length !== Object.keys(allowed).length;
