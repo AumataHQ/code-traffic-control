@@ -130,7 +130,7 @@ const motionRate=o=>o.f.speedReason==='waiting'?1:(airs.get(o.f.id)?.rate??meanR
 function fly(A,dt){
  if(!dt||!A.length)return;
  const lo=inn(0),hi=out(0),step=dt*flow*pace(0),nominal=step*(lo+hi)/2,gap=26*size/R;
- const ease=Math.exp(-3*dt);
+ const ease=Math.exp(-3*dt),steer=1-Math.exp(-dt/.17);
  for(const o of A){
   const target=motionRate(o),before=o.rate??target;
   o.rate=target+(before-target)*ease;
@@ -139,11 +139,29 @@ function fly(A,dt){
  }
  const pairs=neighbors(A,gap,true);
  for(const o of A){
-  // Ease back toward the ETA lane. Pause that motion with the turn when
-  // someone points at a jet, or a stopped pair can slide into each other.
-  const r=o.r,dr=(goal(o)-r)*dt*1.5,limit=o.travel*.55;
-  const shift=(dr+o.u*dt*2.5)*flow;
-  o.r=r<lo||r>hi?r+dr:keep(0,r+Math.max(-limit,Math.min(limit,shift)));
+  const r=o.r,restore=(goal(o)-r)*1.5;
+  // Only a real stage change starts a new heading. Traffic can move
+  // the edge past a jet that is already banking.
+  const s=o.steer??={lateral:0};
+  s.bankWeight=1;
+  if(r<lo||r>hi){
+   s.lateral=0;
+   o.r=r+restore*dt;
+   // Start turning toward the tangent within .2s of the edge at the
+   // current radial speed. Leave the transfer path and clearances intact.
+   if(s.heading!==undefined&&!hover){
+    const remaining=Math.max(0,lo-o.r,o.r-hi);
+    s.bankWeight=Math.min(1,remaining/(.2*Math.abs(restore)));
+   }
+  }else{
+   // A close pass can reverse the requested side on consecutive frames.
+   // Ease lateral velocity, leaving the final clearance correction immediate.
+   const limit=.38*o.travel/dt;
+   const target=hover?0:Math.max(-limit,Math.min(limit,(restore+o.u*2.5)*flow));
+   s.lateral+=(target-s.lateral)*steer;
+   s.lateral=Math.max(-limit,Math.min(limit,s.lateral));
+   o.r=keep(0,r+s.lateral*dt);
+  }
   // A lane change uses part of the same distance. Keep moving forward
   // during takeoff or a change of stage, whose timing is independent.
   const arc=Math.sqrt(Math.max(.36*o.travel**2,o.travel**2-(o.r-r)**2));
@@ -218,8 +236,11 @@ function yieldSpace(o,x,y,push){
  o.off=Math.max(o.minOff,Math.min(o.maxOff,o.off+x*push/o.r));
  o.r=Math.max(o.minR,Math.min(o.maxR,o.r+y*push));
 }
-function spread(dt,now){
- const D=33*aim;for(let g=0;g<3;g++){const A=[];for(const k in pl){const o=pl[k];if(!o.gone&&!o.out&&o.g===g&&o.wait!==0&&o.th!==null){o.v=o.u=0;A.push(o)}}
+function spread(dt,staticRing){
+ const D=33*aim,now=staticRing!==undefined;
+ for(let g=0;g<3;g++){
+  if(now&&g!==staticRing)continue;
+  const A=[];for(const k in pl){const o=pl[k];if(!o.gone&&!o.out&&o.g===g&&o.wait!==0&&o.th!==null){o.v=o.u=0;A.push(o)}}
   const w=dt*flow*pace(g);
   if(!now&&g===0){fly(A,dt);continue}
   const n=A.length;for(let i=0;i<n;i++)for(let j=i+1;j<n;j++){const p=A[i],q=A[j],y=(p.r-q.r)*R;if(Math.abs(y)>=D)continue;const m=(p.r+q.r)/2*R;let x=wrap(p.off-q.off)*m;
@@ -261,7 +282,7 @@ function crew(jump,oldLane){
    return
   }
   if(!o||o.gone||o.wait===0){const n=pl[f.id]={f,b:o?o.b:button(f),th:null,r:s[1]==='air'&&t-s[0]<4&&!jump&&!calm.matches?1.05:null,g,a:0,h:[],off:0,dr:0,wait:null};n.b.style.display='';nu.add(n)}
-  else{o.out=0;if(o.g!==g){o.g=g;o.rate=1;if(o.th!==null)o.off=wrap(o.th-rot[g])}}});
+  else{o.out=0;if(o.g!==g){o.g=g;o.rate=1;o.steer=null;if(o.th!==null)o.off=wrap(o.th-rot[g])}}});
  const here=[0,1,2].map(g=>Object.values(pl).filter(o=>!o.out&&!o.gone&&o.g===g));
  // A resize, tab return or full snapshot can include planes already in flight.
  // In reduced motion a new flight or a stage change needs a static layout,
@@ -270,20 +291,25 @@ function crew(jump,oldLane){
  if(calm.matches&&!oldLane)oldLane=[inn(0),out(0)];
  fit(here.map(a=>a.length),jump);if(jump||calm.matches)size=aim;
  here.forEach((all,g)=>{const n=Math.max(1,Math.ceil(all.length*36*aim/(TAU*(inn(g)+out(g))/2*R)));
+  // Departures can collapse a waiting or checks lane without changing any
+  // survivor's stage. Only that ring needs new positions while motion is off.
+  const relane=calm.matches&&g>0&&all.length>1&&n!==lanes[g];
   if(n!==lanes[g]){lanes[g]=n;[...all].sort((a,b)=>(a.off+TAU)%TAU-(b.off+TAU)%TAU).forEach((o,i)=>o.lane=i%n)}else all.filter(o=>nu.has(o)||o.lane===undefined||o.lg!==g).forEach(o=>{const c=Array(n).fill(0);all.forEach(x=>{if(x!==o&&x.lg===g)c[x.lane]++});o.lane=c.indexOf(Math.min(...c))});all.forEach(o=>o.lg=g);
   const set=o=>{if(o.r===null||jump&&o.r>1)o.r=goal(o);o.th=rot[g]+o.off;if(o.r<1)arc(o)};
-  if(arrange){
+  if(arrange||relane){
    all.sort((a,b)=>ord.indexOf(a.f.p)-ord.indexOf(b.f.p)).forEach((o,i)=>{
     o.off=wrap(i*TAU/all.length);o.lane=i%n;o.th=0;
     // Break ties for coincident ETAs so the initial spacing pass can
     // separate neighbors radially before the first frame.
     o.dr=g===0&&o.f.first!=null?o.lane-(n-1)/2:0;
     o.r=goal(o);
-   });return
+   });
+   if(all.length>1)for(let i=0;i<160;i++)spread(1,g);
+   all.forEach(o=>{o.th=rot[g]+o.off;arc(o)});
+   return
   }
   all.filter(o=>nu.has(o)).forEach(o=>{const z=all.filter(x=>x.th!==null).map(x=>(x.off+TAU)%TAU).sort((x,y)=>x-y);let best=-1,at=0;z.forEach((x,i)=>{const nx=i+1<z.length?z[i+1]:z[0]+TAU;if(nx-x>best){best=nx-x;at=(x+nx)/2}});o.off=wrap(at);set(o);if(o.r>1)lights.push({k:0,th:o.th,c:P[o.f.p].c})})});
- if(arrange){for(let i=0;i<160;i++)spread(1,true);here.forEach((all,g)=>all.forEach(o=>{o.th=rot[g]+o.off;arc(o)}))}
- else if(oldLane)refitAir(here[0],oldLane,nu);
+ if(!arrange&&oldLane)refitAir(here[0],oldLane,nu);
 }
 function tags(){
  for(const k in pl){const o=pl[k],f=o.f,s=phase(f);if(!s||o.gone)continue;const T=o.b.firstChild,G=groupOf(f.id);let cls='',x='';
@@ -294,6 +320,28 @@ function tags(){
   const say=`${f.cs}, ${f.n}, ${P[f.p].n}, ${SAY[s[1]]}, ${plain(arrival(f,s))}`;if(o.say!==say){o.say=say;o.b.setAttribute('aria-label',say)}}
 }
 const plain=h=>h.replace(/<[^>]*>/g,'');
+function pointPlane(o,dt,turnWeight,maxTurn){
+ const r=o.pr,th=o.pt;
+ // Data-only repaints have no new direction. Rebase the next velocity
+ // sample in case the scope was resized, without straightening a bank.
+ o.pr=o.r;o.pt=o.th;
+ if(!dt&&o.ang!==undefined&&!calm.matches)return;
+ const vr=dt&&r!==undefined&&!calm.matches?(o.r-r)*R/dt:0;
+ const vt=dt&&th!==undefined?wrap(o.th-th)*o.r*R/dt:0;
+ // As the fleet slows to a hover stop, ignore tiny sideways corrections.
+ const floor=o.g===0&&!hover?1e-5:.5*pace(o.g)*o.r*R;
+ const s=o.steer;
+ const bank=Math.abs(vr*dt)<40?Math.atan2(vr,Math.max(vt,floor)):0;
+ o.ang=o.th+Math.PI/2-bank*(s?.bankWeight??1);
+ if(!s)return;
+ // A new ring starts on the actual course. Subsequent turns take the
+ // shorter arc across the angle seam, bounded in radians per second.
+ if(!hover&&s.heading!==undefined){
+  const turn=wrap(o.ang-s.heading)*turnWeight;
+  o.ang=s.heading+Math.max(-maxTurn,Math.min(maxTurn,turn));
+ }
+ s.heading=o.ang;
+}
 function move(dt){
  if(!W)return;
  const want=hover&&pl[hover]&&!pl[hover].gone?0:1;flow+=(want-flow)*Math.min(1,dt*5);size+=(aim-size)*Math.min(1,dt*2);beat++;
@@ -301,6 +349,7 @@ function move(dt){
  const g=cx2;g.clearRect(0,0,W,H);
  if(!calm.matches){sweep=wrap(sweep+dt*TAU/12);beam.firstChild.style.transform=`rotate(${(sweep+Math.PI/2).toFixed(4)}rad)`}
  for(let i=lights.length;i--;){const l=lights[i];l.k+=dt/1.8;if(l.k>=1||calm.matches){lights.splice(i,1);continue}const q=.05+.3*(1-(1-l.k)**3);g.globalAlpha=(1-l.k)**1.5;g.strokeStyle=l.c;g.lineWidth=3.5;g.beginPath();g.arc(cx,cy,R-1,l.th-q,l.th+q);g.stroke()}g.globalAlpha=1;
+ const turnWeight=1-Math.exp(-dt/.085),maxTurn=dt*150*Math.PI/180;
  const L=[];pulse.k+=dt;
  for(const k in pl){const o=pl[k];if(o.gone)continue;const f=o.f,s=phase(f);
   if(o.out||!s){o.a-=dt*(calm.matches?99:3.5);if(o.a<=0){o.gone=1;o.b.style.display='none';o.h.length=0;if(hover===k)hover=null;if(!by[k]){o.b.remove();delete pl[k]}continue}}else o.a=calm.matches?1:Math.min(1,o.a+dt*2.4);
@@ -313,8 +362,8 @@ function move(dt){
    else if(o.g!==0||o.out)o.r+=(goal(o)-o.r)*Math.min(1,dt*1.5);
   }
   const x=cx+Math.cos(o.th)*o.r*R,y=cy+Math.sin(o.th)*o.r*R,l=o.h.at(-1);
-  // it points along its circle, tilted by how fast it's moving in or out. That comes from its speed, not from the last step, which on a fast screen is too small to tell
-  if(o.wait!==0){const vr=dt>0&&o.pr!==undefined&&!calm.matches?(o.r-o.pr)*R/dt:0,vt=dt>0&&o.pt!==undefined?wrap(o.th-o.pt)*o.r*R/dt:0;o.ang=o.th+Math.PI/2-(Math.abs(vr*dt)<40?Math.atan2(vr,Math.max(vt,o.g===0?1e-5:.5*pace(o.g)*o.r*R)):0);o.pr=o.r;o.pt=o.th}
+  if(o.out||calm.matches)o.steer=null;
+  if(o.wait!==0)pointPlane(o,dt,turnWeight,maxTurn);
   if(!l||Math.hypot(x-l[0],y-l[1])>3.2)o.h.push([x,y]);
   o.x=x;o.y=y;let d=0,i=o.h.length-1;const long=(o.wait===0?150:92)*size;for(;i>0;i--){d+=Math.hypot(o.h[i][0]-o.h[i-1][0],o.h[i][1]-o.h[i-1][1]);if(d>long)break}if(i>0)o.h.splice(0,i);
   if(calm.matches)arc(o);

@@ -43,10 +43,11 @@ async function airspeedMotion(b, url, width) {
       });
     };
     const sample = (tps, age = 0) => ({airspeedSample: {tps, at: Date.now() - age, basis: 'visible'}});
-    const set = (...list) => tower.take({now: Date.now(), all: true, flights: list.map((data, i) => ({
+    const flight = (data, i) => ({
       id: 'test' + i, cs: 'AB ' + (100 + i), p: 'test', n: 'Test ' + i, by: 'Agent', on: 'Studio', c: '#fff',
       ph: [[Date.now() - 6e5, 'air', 'Working']], ...data,
-    }))});
+    });
+    const set = (...list) => tower.take({now: Date.now(), all: true, flights: list.map(flight)});
     const fresh = (...list) => { set(); set(...list); };
     fresh(sample(10), sample(90), {}, {airspeed: 0, speedReason: 'tool'}, {stale: true, ...sample(900)});
     const mixed = travel(3000);
@@ -71,13 +72,13 @@ async function airspeedMotion(b, url, width) {
     fresh(sample(90), {}, {ph: [[Date.now() - 6e4, 'hold', 'Question']], ...sample(3000)});
     const waiting = travel(1000);
     // Trace actual screen distance through the turn, including any change of lane.
-    const trace = (seconds, hz) => {
+    const trace = (seconds, hz, inspect) => {
       const beam = document.querySelector('#beam'), radius = parseFloat(beam.style.width) / 2;
       const cx = parseFloat(beam.style.left) + radius, cy = parseFloat(beam.style.top) + radius;
       let prev = tower.planes(), min = Infinity, worst = 0, backward = 0;
       const px = prev.map(() => 0), angle = prev.map(() => 0);
       for (let i = 0; i < seconds * hz; i++) {
-        window.step(1000 / hz);
+        window.step(1000 / hz, 1000 / hz);
         const current = tower.planes();
         current.forEach((o, j) => {
           const dx = o.x - prev[j].x, dy = o.y - prev[j].y, d = Math.hypot(dx, dy);
@@ -88,6 +89,7 @@ async function airspeedMotion(b, url, width) {
           angle[j] += Math.atan2(cross, x * (x - dx) + y * (y - dy));
           for (let k = 0; k < j; k++) min = Math.min(min, (o.x - current[k].x) ** 2 + (o.y - current[k].y) ** 2);
         });
+        if (inspect) inspect(prev, current, i);
         prev = current;
       }
       return {pxS: px.slice(0, 3).map(n => n / seconds), angle: angle.slice(0, 2), min: Math.sqrt(min), threshold: 19 * tower.size, worst, backward, count: prev.length};
@@ -112,6 +114,88 @@ async function airspeedMotion(b, url, width) {
     fresh(...fleet.map(tps => eta(15, tps)));
     const together = trace(2, 60);
     const traffic = () => fleet.map(tps => tps ? sample(tps) : {});
+    // Compare noses on the shortest arc, including turns through 360°.
+    const degrees = angle => Math.atan2(Math.sin(angle), Math.cos(angle)) * 180 / Math.PI;
+    const bearing = o => (degrees(o.ang) + 360) % 360;
+    const steering = [];
+    for (const hz of innerWidth === 1440 ? [15, 60, 120] : [60]) {
+      const frame = 1000 / hz;
+      fresh(...traffic().slice(0, 20));
+      window.step(1000, frame); // skip initial placement, then hold every speed and ring fixed
+      const last = new Map();
+      let sharp = 0, nearTraffic = 0, reversals = 0, crossings = 0, peak = 0, travelAtPeak = 0, maxBank = 0;
+      const pass = trace(12, hz, (prev, current, i) => {
+        current.forEach((o, j) => {
+          const a = prev[j], turn = degrees(o.ang - a.ang);
+          maxBank = Math.max(maxBank, Math.abs(degrees(o.off)));
+          if (Math.abs(bearing(o) - bearing(a)) > 270) crossings++;
+          if (Math.abs(turn) > peak) {
+            peak = Math.abs(turn);
+            travelAtPeak = Math.hypot(o.x - a.x, o.y - a.y);
+          }
+          if (Math.abs(turn) <= 30) return;
+          sharp++;
+          if (current.some(q => q !== o && Math.hypot(q.x - o.x, q.y - o.y) < 85 * tower.size)) nearTraffic++;
+          const prior = last.get(o.id);
+          if (prior && i - prior.i <= hz / 4 && prior.turn * turn < 0) reversals++;
+          last.set(o.id, {i, turn});
+        });
+      });
+      // Repainting the same state must not snap a banking jet back to tangent.
+      let banked = tower.planes();
+      for (let i = 0; i < 3 * hz && !banked.some(o => Math.abs(degrees(o.off)) > 5); i++) {
+        window.step(frame, frame);
+        banked = tower.planes();
+      }
+      tower.take({now: Date.now()});
+      const repaint = Math.max(...tower.planes().map((o, i) => Math.abs(degrees(o.ang - banked[i].ang))));
+      const bank = Math.max(...banked.map(o => Math.abs(degrees(o.off))));
+      steering.push({hz, crossings, sharp, nearTraffic, reversals, peak, travelAtPeak, repaint, bank, maxBank,
+        gap: pass.min / tower.size, count: pass.count, speeds: pass.pxS});
+    }
+    // The first frame may turn straight onto a new course. Keep watching
+    // through ring entry, which can come well after the initial response.
+    const transfers = [];
+    for (const [from, stage, group] of [['air', 'line', 1], ['line', 'check', 2], ['check', 'air', 0], ['line', 'air', 0], ['takeoff', 'air', 0]]) {
+      const launch = from === 'takeoff';
+      fresh({...sample(40), ph: [[Date.now() - 6e5, launch ? 'line' : from, 'Working']]});
+      window.step(4000, 1000 / 60);
+      // A live addition starts outside the scope. A snapshot skips takeoff.
+      const jet = flight({...sample(40), ph: [[Date.now(), stage, 'Working']]}, launch ? 1 : 0);
+      tower.take({now: Date.now(), flights: [jet]});
+      const position = () => tower.planes().find(o => o.id === jet.id);
+      let prev = position(), error = 0, settledError = 0, changed = false, peak = 0, frame = 0;
+      const start = prev.r;
+      for (let i = 1; i <= 4 * 60; i++) {
+        window.step(1000 / 60);
+        const o = position(), turn = Math.abs(degrees(o.ang - prev.ang));
+        const course = Math.atan2(o.y - prev.y, o.x - prev.x), off = Math.abs(degrees(o.ang - course));
+        if (i >= 6 && i <= 18) error = Math.max(error, off);
+        if (i > 3 * 60) settledError = Math.max(settledError, off);
+        if (i === 18) changed = o.g === group && (group || launch ? o.r < start : o.r > start);
+        if (i > 1 && turn > peak) { peak = turn; frame = i; }
+        prev = o;
+      }
+      transfers.push({from, stage, changed, error, settledError, start, end: prev.r, peak, frame});
+    }
+    // A busy Checks ring shrinks the icons. When it clears, the usable
+    // edge moves past two settled Building jets that are near their ETA.
+    fresh(eta(29.75, 10), eta(29.75, 40), ...Array.from({length: 70}, () => ({ph: [[Date.now() - 6e5, 'check', 'Working']]})));
+    window.step(4000, 1000 / 60);
+    const crowded = tower.size, checks = tower.planes().filter(o => o.g === 2);
+    let settled = tower.planes().filter(o => o.g === 0), peak = 0, frame = 0;
+    tower.take({now: Date.now(), gone: checks.map(o => o.id)});
+    for (let i = 0; i <= 4 * 60; i++) {
+      if (i) window.step(1000 / 60);
+      const current = tower.planes();
+      current.forEach(o => {
+        const prev = settled.find(p => p.id === o.id);
+        const turn = Math.abs(degrees(o.ang - prev.ang));
+        if (turn > peak) { peak = turn; frame = i; }
+      });
+      settled = current;
+    }
+    const churn = {crowded, clear: tower.size, count: settled.length, peak, frame};
     fresh(...traffic());
     const dense = trace(65, 60);
     window.startPass = n => {
@@ -120,7 +204,7 @@ async function airspeedMotion(b, url, width) {
       window.step(n === 2 ? 25400 : 8700, 1000 / 60);
       document.querySelector('#cv').scrollIntoView({block: 'center', behavior: 'instant'});
     };
-    return {mixed, displacement, first, switched, tab, afterTab, missing, extremes, beforeExpiry, expired, waiting, radii, speeds, pass, shift, equal, together, dense};
+    return {mixed, displacement, first, switched, tab, afterTab, missing, extremes, beforeExpiry, expired, waiting, radii, speeds, pass, shift, equal, together, dense, steering, transfers, churn};
   });
   const near = (a, b) => a.length === b.length && b.every((v, i) => Math.abs(a[i] - v) < .01);
   const {mixed, displacement, first, switched, tab, afterTab, missing, extremes, beforeExpiry, expired, waiting, radii, speeds, pass, shift, equal, together, dense} = results;
@@ -144,6 +228,23 @@ async function airspeedMotion(b, url, width) {
     together.count === 100 && together.min >= together.threshold, JSON.stringify(together));
   ok(`100 mixed speeds stay separated and move continuously for 65s at 60 Hz and ${width}px`,
     dense.count === 100 && dense.min >= dense.threshold && dense.worst < 2 && !dense.backward, JSON.stringify(dense));
+  for (const s of results.steering) {
+    const at = `${s.hz} Hz at ${width}px`;
+    ok(`20 mixed-speed jets pass closely and cross 0° without overlap, ${at}`,
+      s.count === 20 && s.gap >= 19 && s.gap < 40 && s.crossings > 0 && s.speeds[0] < s.speeds[2] && s.speeds[2] < s.speeds[1], JSON.stringify(s));
+    ok(`cruising noses avoid repeated turns over 30° or abrupt reversals, ${at}`,
+      s.sharp < 2 && s.peak < 45 && s.maxBank < 90, JSON.stringify(s));
+    ok(`a zero-time heartbeat preserves the heading during a bank, ${at}`, s.bank > 5 && s.repaint < .1, JSON.stringify(s));
+  }
+  for (const t of results.transfers) {
+    const route = `${t.from} to ${t.stage} at ${width}px`;
+    ok(`${route} faces the new course within 100ms`, t.changed && t.error < 25, JSON.stringify(t));
+    ok(`${route} settles without a sudden turn over 4s at 60 Hz`,
+      t.peak < 30 && t.settledError < 25 && (t.from !== 'takeoff' || t.start > 1) && (t.stage !== 'air' || (t.end > .67 && t.end < 1)), JSON.stringify(t));
+  }
+  const {churn} = results;
+  ok(`settled Building jets keep steering smoothly as Checks clears at ${width}px`,
+    churn.count === 2 && churn.clear > churn.crowded && churn.peak < 30, JSON.stringify(churn));
   const target = await p.evaluate(() => {
     const rect = document.querySelector('#cv').getBoundingClientRect(), planes = tower.planes();
     const o = planes.find(o => o.y + rect.top > 0 && o.y + rect.top < innerHeight && planes.some(q => q !== o && Math.hypot(q.x - o.x, q.y - o.y) < 30 * tower.size));
