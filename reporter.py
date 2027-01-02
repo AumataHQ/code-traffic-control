@@ -4128,11 +4128,10 @@ class Machine:
             try:
                 if job.startswith("claude:"): raise Refused("Claude Code can't be answered from here.")
                 go = self.apps["Codex"].answer(job[6:], ask, a["answers"]) if job.startswith("codex:") else (self.t3 or T3()).answer(job, ask, a["answers"])
-                # The tower keys answers by the question ID it last saw, which changes form at the
-                # sha256 upgrade. The same open question can therefore arrive twice, under two
-                # envelope and question IDs. Only the first of those may be passed on.
+                # The envelope lookup above prevents automatic replay after a timeout.
+                # Only a confirmed delivery blocks an explicit retry in a new envelope.
                 key, forms = getattr(go, "key", None), getattr(go, "forms", ())
-                dup = next((v for v in self.given.values() if v.get("ok") is not False
+                dup = next((v for v in self.given.values() if v.get("ok") is True
                             and (key and v.get("on") == key or v.get("ask") in forms)), None) if key else None
                 if dup is not None:
                     self.keep(i, ask=ask, ok=dup.get("ok"), on=key, **({"error": dup["error"]} if dup.get("error") else {}))

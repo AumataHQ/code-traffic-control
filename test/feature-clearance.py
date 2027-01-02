@@ -359,6 +359,17 @@ class TestShortIds(unittest.TestCase):
         for k, v in attrs.items(): setattr(m, k, v)
         return m
 
+    def test_uncertain_delivery_allows_only_an_explicit_retry(self):
+        calls = []
+        def send():
+            calls.append(1)
+            if len(calls) == 1: raise TimeoutError("synthetic timeout")
+        send.key, send.forms = "t3:job:q", ("q",)
+        m = self.machine("retry.json", t3=type("Stub", (), {"answer": lambda *args: send})())
+        results = [m.answer(dict(id=i, job="job", ask="q", answers=[]))["ok"] for i in ("a", "a", "b", "b", "c")]
+        self.assertEqual(results, [False, False, True, True, True])
+        self.assertEqual(len(calls), 2)
+
     def test_codex_old_envelope_fails_closed_and_the_fresh_one_sends_once(self):
         old = hashlib.sha1(b"call-1", usedforsecurity=False).hexdigest()[:20]
         for n, order in enumerate([(old, r.tag("call-1")), (r.tag("call-1"), old)]):
