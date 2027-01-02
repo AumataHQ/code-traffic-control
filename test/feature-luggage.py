@@ -188,7 +188,7 @@ class Bags(unittest.TestCase):
         active = self.job("running", [str(self.root / "mine"), str(alias / "mine")], root=alias)
         work = self.see(active)
         self.assertEqual(len(work), 1)
-        self.assertEqual(work[0]["dir"], reporter.short(str(self.root)))
+        self.assertEqual(work[0]["dir"], reporter.stable(str(self.root)))
         self.assertEqual(work[0]["files"], ["mine"])
         self.assertFalse(self.see(self.job("completed")))
         self.assertTrue(self.see(self.job("completed"), later=61))

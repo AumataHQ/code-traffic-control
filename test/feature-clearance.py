@@ -1,5 +1,5 @@
 """Exercise the reporter against private synthetic records, including a single-file install."""
-import json, runpy, shutil, subprocess, sys, unittest
+import hashlib, importlib.util, json, runpy, shutil, socket, sqlite3, subprocess, sys, time, unittest
 from pathlib import Path
 
 fixtures = runpy.run_path(str(Path(__file__).with_name("feature-crew.py")))
@@ -218,6 +218,144 @@ class TestClearance(unittest.TestCase):
         raw = subprocess.check_output([sys.executable, "-I", single, "--once"], env={"HOME": str(d), "PATH": str(d)}, cwd=d)
         self.assertNotIn(SYNTHETIC_MARKER, raw.decode())
         self.assertEqual(json.loads(raw)["jobs"][0]["local"], local("yarn test", 2, "failed"))
+
+
+class TestShortIds(unittest.TestCase):
+    def test_makes_pr_needs_the_command_with_an_option(self):
+        for payload in [{"command": "gh pr create --title Ready"},
+                        {"command": "gh pr create\n--title Ready"},
+                        {"command": "gh pr create \\n --fill"},
+                        {"input": "pull_request_create"}]:
+            self.assertTrue(r.MAKES_PR.search(json.dumps(payload)), payload)
+        for payload in [{"command": "gh pr create"},
+                        {"command": "gh pr create Ready please"},
+                        {"command": "gh pr create a --title mentioned later"},
+                        {"command": "please run gh pr create"}]:
+            self.assertFalse(r.MAKES_PR.search(json.dumps(payload)), payload)
+        self.assertFalse(r.MAKES_PR.search("gh pr create" + "\\n" * 20000 + "later"))
+
+    def test_short_ids_are_sha256_at_the_existing_length(self):
+        for value in ["request-1", 123, ("thread", 2)]:
+            self.assertEqual(r.short(value), hashlib.sha256(str(value).encode()).hexdigest()[:20])
+            self.assertEqual(len(r.short(value)), 20)
+            self.assertEqual(r.was(value), hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20])
+            self.assertEqual(r.stable(value), r.was(value))
+            self.assertNotEqual(r.short(value), r.was(value))
+            self.assertTrue(r.same_id(value, r.short(value)))
+            self.assertTrue(r.same_id(value, r.was(value)))
+            self.assertFalse(r.same_id(value, r.short("other")))
+
+    def test_t3_answer_accepts_current_and_previous_ids_once_routed(self):
+        t = object.__new__(r.T3)
+        t.rows = lambda *a: [("request-1",)]
+        t.asked = lambda thread, rid: [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]
+        for ask in [r.short("request-1"), r.was("request-1")]:
+            self.assertTrue(callable(t.answer("plane", ask, [{"pick": [1]}])))
+        with self.assertRaises(r.Refused):
+            t.answer("plane", r.short("request-2"), [{"pick": [1]}])
+
+    def test_codex_answer_accepts_current_and_previous_ids(self):
+        s = object.__new__(r.Session)
+        s.ask = {"id": "call-1", "qs": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}]}
+        s.runs = [{"status": "running"}]
+        app = object.__new__(r.Codex)
+        app.all, app.read = {"job-1": s}, lambda session, helper=False: None
+        for ask in [r.short("call-1"), r.was("call-1")]:
+            self.assertTrue(callable(app.answer("job-1", ask, [{"pick": [0]}])))
+        with self.assertRaises(r.Refused):
+            app.answer("job-1", r.short("call-2"), [{"pick": [0]}])
+
+    def test_machine_passes_a_previous_id_answer_on_only_once(self):
+        sent = []
+        class FakeCodex:
+            def answer(self, job, ask, given):
+                sent.append((job, ask))
+                return lambda: sent.append("sent")
+        store, old_store = root / "short-id-answers.json", r.STORE
+        r.STORE = str(store)
+        self.addCleanup(setattr, r, "STORE", old_store)
+        m = object.__new__(r.Machine)
+        m.given, m.t3, m.ver, m.apps = {}, None, "before", {"Codex": FakeCodex()}
+        answer = {"id": "envelope-1", "job": "codex:job-1", "ask": r.was("call-1"), "answers": [{"pick": [0]}]}
+        self.assertTrue(m.answer(answer)["ok"])
+        self.assertTrue(m.answer(answer)["ok"])
+        self.assertEqual(sent, [("job-1", r.was("call-1")), "sent"])
+        self.assertEqual(json.loads(store.read_text())["envelope-1"]["ask"], r.was("call-1"))
+
+    def test_quota_ids_match_usage_tank_exactly(self):
+        spec = importlib.util.spec_from_file_location("usage_for_test", Path(r.__file__).resolve().parent / "usage.py")
+        usage = importlib.util.module_from_spec(spec); spec.loader.exec_module(usage)
+        old = lambda text: hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:20]
+        home = root / "quota-home"; home.mkdir()
+        (home / ".claude.json").write_text(json.dumps(
+            {"cachedUsageUtilization": {"accountUuid": "acct-claude", "fetchedAtMs": 1700000000000,
+                                        "utilization": {"limits": [{"kind": "session", "percent": 25}]}}}))
+        claude = r.Fuel.claude(str(home), None)
+        self.assertEqual(claude["id"], usage.tank("claude", "acct-claude"))
+        self.assertEqual(claude["id"], old("claude:acct-claude"))
+        self.assertNotEqual(claude["id"], r.short("claude:acct-claude"))
+        (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "acct-codex"}}))
+        session = home / "sessions" / "a" / "b" / "c" / "x.jsonl"; session.parent.mkdir(parents=True)
+        session.write_text(json.dumps({"timestamp": "2027-01-01T00:00:00Z", "payload": {"type": "token_count",
+            "rate_limits": {"limit_id": "codex", "primary": {"window_minutes": 300, "used_percent": 10, "resets_at": 1700000000}}}}, separators=(",", ":")) + "\n")
+        codex = r.Fuel.codex(str(home), None)
+        self.assertEqual(codex["id"], usage.tank("codex", "acct-codex"))
+        self.assertEqual(codex["id"], old("codex:acct-codex"))
+        fake = home / "fake-agy"; fake.write_text("#!/bin/sh\nprintf '%s' '{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini models\",\"buckets\":[{\"id\":\"b1\",\"window\":\"5h\",\"remaining_fraction\":0.5}]}]}}}'\n")
+        fake.chmod(0o755)
+        fuel = object.__new__(r.Fuel); fuel.AGY = str(fake)
+        fuel.ask()
+        self.assertEqual(fuel.agy["id"], old("antigravity:" + socket.gethostname()))
+        self.assertEqual(fuel.agy["id"], r.stable("antigravity:" + socket.gethostname()))
+
+    def test_persisted_luggage_notes_survive_with_established_key_and_identity(self):
+        old = lambda value: hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20]
+        job = {"id": "job-1", "runs": [{"n": 2, "started": "2027-01-01T00:00:00Z", "status": "completed"}]}
+        self.assertEqual(r.Luggage.key(job), old(("job-1", 2, "2027-01-01T00:00:00Z")))
+        repo = Path(r.__file__).resolve().parent
+        stat = (repo / ".git").lstat()
+        self.assertEqual(r.Luggage.identity(str(repo)), old((stat.st_dev, stat.st_ino)))
+        store, old_store = root / "luggage-answers.json", r.STORE
+        r.STORE = str(store); self.addCleanup(setattr, r, "STORE", old_store)
+        note = {"paths": ["mine"], "branch": "change", "identity": old((stat.st_dev, stat.st_ino)),
+                "match": old(("change", ["mine"], [], None)), "alone": True}
+        (root / "luggage-answers.json.luggage.json").write_text(json.dumps({r.Luggage.key(job): {str(repo): note}}))
+        loaded = r.Luggage()
+        self.assertEqual(loaded.notes[r.Luggage.key(job)][str(repo)], note)
+        self.assertEqual(loaded.notes[r.Luggage.key(job)][str(repo)]["identity"], r.Luggage.identity(str(repo)))
+
+    def test_cleanup_group_matches_a_persisted_batch_without_relaunching(self):
+        old = lambda value: hashlib.sha1(str(value).encode(), usedforsecurity=False).hexdigest()[:20]
+        batch = "123e4567-e89b-12d3-a456-426614174000"
+        group = old((batch.lower(), "project-1"))
+        self.assertEqual(r.stable((batch.lower(), "project-1")), group)
+        self.assertNotEqual(r.short((batch.lower(), "project-1")), group)
+        i, expires = "123e4567-e89b-12d3-a456-426614174001", int(time.time() * 1000) + 3600000
+        db = sqlite3.connect(":memory:"); self.addCleanup(db.close)
+        db.execute("create table launches(id text primary key collate nocase, token text, batch text, until integer, state text, url text)")
+        db.execute("insert into launches values ('other', 'old-token', ?, ?, 'done', null)", (group, expires))
+        cleanup = object.__new__(r.Cleanup)
+        job = {"id": "job-1", "_project": "project-1"}
+        cleanup.active = {i: ({"id": i, "job": "job-1", "batch": batch, "token": "new-token", "expires": expires},
+                                (job, str(root), {}, time.time(), None))}
+        launched = []
+        cleanup.verify = lambda targets: {x: object() for x in targets}
+        cleanup.launch = lambda live: launched.append(live) or ("done", "https://example.invalid/pr")
+        answers = {i: {"id": i, "state": "failed"}}
+        cleanup.dispatch(db, answers)
+        self.assertEqual(launched, [])
+        self.assertEqual(answers[i]["state"], "failed")
+
+    def test_session_job_carries_the_previous_id_only_as_a_local_note(self):
+        s = object.__new__(r.Session)
+        s.runs = [{"n": 1, "status": "running", "started": at(0), "done": None, "model": None}]
+        s.ask = {"id": "call-1", "since": at(1), "qs": [{"question": "Which?", "options": [{"label": "A"}]}], "why": None}
+        s.title = s.first = s.repo = s.model = s.native = None
+        s.cwd, s.prs, s.heads, s.wrote, s.turn_wrote = "", set(), set(), set(), set()
+        j = s.job("codex:job-1", at(-1))
+        self.assertEqual(j["ask"]["id"], r.short("call-1"))
+        self.assertEqual(j["_askwas"], r.stable("call-1"))
+        self.assertNotIn("_askwas", json.dumps(r.Work().add([j])))
 
 
 if __name__ == "__main__":
