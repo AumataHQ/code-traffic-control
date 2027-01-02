@@ -21,28 +21,49 @@ function prPhases(pr, from) {
   return out;
 }
 const tidy = ph => ph.sort((a, b) => a[0] - b[0]).filter((p, i, a) => !i || p[1] !== a[i - 1][1] || p[2] !== a[i - 1][2]);
+const REASONS = new Set(['tests', 'tool', 'waiting', 'idle']);
+// Optional speedBasis: how a positive airspeed was measured. Only these exact strings pass; anything else is dropped while the valid speed stays.
+const BASES = new Set(['decode', 'reply', 'api', 'recent']);
+// Optional live readings, validated the same way at every boundary. Each field
+// stands alone: a bad one is dropped, never clamped, coerced or invented.
+export const cleanReadings = j => {
+  const o = {};
+  if (Number.isInteger(j?.airspeed) && j.airspeed >= 0 && j.airspeed <= 100000) o.airspeed = j.airspeed;
+  if (o.airspeed > 0 && BASES.has(j?.speedBasis)) o.speedBasis = j.speedBasis;
+  if (Number.isInteger(j?.linesChanged) && j.linesChanged >= 0 && j.linesChanged <= 100000000) o.linesChanged = j.linesChanged;
+  if (o.airspeed === 0 && REASONS.has(j?.speedReason)) o.speedReason = j.speedReason;
+  return o;
+};
 
 export function fromJob(job, machine, prs) {
   // its own pull requests: the ones it was seen opening, or whose branch it was seen pushing
   const heads = new Set(job.heads || []), mine = [...prs.values()].filter(p => job.prs.includes(p.key) || heads.has(p.branch) && (!job.repo || p.repo === job.repo)), out = [];
-  let cur = null;
-  const runs = [...job.runs].sort((a, b) => a.n - b.n);
+  const end = p => p.merged || p.closed ? ms(p.merged || p.closed) : Infinity;
+  let cur = null, left = null;
+  // T3 retains cancelled queue entries. They can't stop a real flight or take its work.
+  const turns = job.runs.filter(r => r.started || !OVER.has(r.status));
+  const runs = (turns.length ? turns : [...job.runs]).sort((a, b) => a.n - b.n);
   runs.forEach((r, i) => {
     const asked = ms(r.asked), start = r.started ? ms(r.started) : null, next = runs[i + 1];
     if (!cur) out.push(cur = {id: job.id + '@' + r.n, p: job.repo || '', n: job.title, by: agentName(job.app, r.model), machine, at: job.project, u: job.url, via: job.via || 't3', ph: []});
     cur.by = agentName(job.app, r.model);
-    if (start === null || start - asked > MIN) cur.ph.push([asked, 'line', 'Waiting for its turn']);
+    if (job.local?.run === r.n) cur.local = job.local;
+    // a message sent while the agent is still at work waits behind that work, and only holds the plane once it's done
+    const before = runs[i - 1], free = !before ? asked : OVER.has(before.status) ? Math.max(asked, before.done ? ms(before.done) : asked) : Infinity;
+    if (free < Infinity && (start === null || start - free > MIN)) cur.ph.push([free, 'line', 'Waiting for its turn']);
     if (start !== null) cur.ph.push([start, 'air', cur.ph.some(p => p[1] === 'air') ? 'Back to work' : 'Took off']);
-    const during = to => mine.filter(p => ms(p.created) >= cur.ph[0][0] - 5 * MIN && ms(p.created) <= to);
+    // a run that's cut short leaves its open pull requests behind. If the agent soon goes on, they're this flight's
+    if (left) { if (cur.ph[0][0] - left.at < 60 * MIN) cur.kept = new Set(left.prs.filter(p => end(p) > cur.ph[0][0]).map(p => p.key)); left = null; }
+    const kept = cur.kept, during = to => mine.filter(p => kept?.has(p.key) || ms(p.created) >= cur.ph[0][0] - 5 * MIN && ms(p.created) <= to);
     if (!OVER.has(r.status)) { cur.prs = during(Infinity).map(p => p.key); if (!next) { cur.work = job.work; cur.help = job.helpers; } if (r.status === 'waiting' && start !== null) cur.ph.push([start + 1, 'line', 'Waiting on another agent']); return; }
     const done = r.done ? ms(r.done) : start ?? asked;
-    if (STOPPED[r.status]) { cur.ph.push([done, 'stop', STOPPED[r.status]]); cur = null; return; }
+    if (STOPPED[r.status]) { left = {at: done, prs: during(done + MIN).filter(p => end(p) > done)}; cur.ph.push([done, 'stop', STOPPED[r.status]]); cur = null; return; }
     const own = during(done + MIN);
     cur.prs = own.map(p => p.key);
-    const end = p => p.merged || p.closed ? ms(p.merged || p.closed) : Infinity, until = Math.max(...own.map(end), -Infinity);
+    const until = Math.max(...own.map(end), -Infinity);
     if (own.length && until > done) {
-      // several at once: the one that ends last decides
-      const last = own.reduce((a, b) => (end(b) > end(a) ? b : a)), upTo = next ? ms(next.started || next.asked) : Infinity;
+      // several at once: the one that ends last decides. Of those still open, it's one whose checks are running, then one that failed
+      const busy = p => ({pending: 2, fail: 1})[p.checks?.state] || 0, last = own.reduce((a, b) => (end(b) > end(a) || end(a) === Infinity && end(b) === Infinity && busy(b) > busy(a) ? b : a)), upTo = next ? ms(next.started || next.asked) : Infinity;
       const ph = prPhases(last, done).filter(p => p[0] < upTo); cur.ph.push(...ph);
       if (ph.some(p => p[1] === 'land' || p[1] === 'stop')) cur = null;
       return;
@@ -50,8 +71,31 @@ export function fromJob(job, machine, prs) {
     cur.ph.push([done, 'land', own.some(p => p.merged) ? 'Finished, already merged' : 'Finished']); cur = null;
   });
   const f = out.at(-1), r = runs.at(-1);
+  if (f && r.started && OVER.has(r.status) && r.done && job.work?.some(w => w.luggage)) f.luggage = {done: ms(r.done), work: job.work};
+  for (const x of out) delete x.kept;
   if (f && job.ask && !OVER.has(r.status)) { f.ph.push([Math.max(ms(job.ask.since), f.ph[0][0]), 'hold', job.ask.text]); f.asks = job.ask.kind === 'user_input' ? 'question' : 'permission'; f.ask = job.ask; }
-  const own = mine.map(p => p.key); out.forEach(f => { f.ph = tidy(f.ph); f.job = job.id; f.parent = job.parent || null; f.own = own; });
+  const own = mine.map(p => p.key); out.forEach(f => {
+    f.ph = tidy(f.ph); f.job = job.id; f.parent = job.parent || null; f.own = own;
+    if (job.subagent === true) f.subagent = true;
+  });
+  // Only the flight for the latest run carries the readings. Earlier flights
+  // from the same job, and pull-request flights nobody reported, get none.
+  const last = out.at(-1), lastRun = runs.at(-1);
+  if (last && lastRun) {
+    const got = cleanReadings(job), kind = last.ph.at(-1)?.[1];
+    if (kind === 'land') {
+      // Known readings clear on landing instead of freezing at their last value.
+      if (got.airspeed !== undefined) { last.airspeed = 0; delete last.speedBasis; }
+      if (got.linesChanged !== undefined) last.linesChanged = 0;
+    } else if (kind !== 'stop') {
+      Object.assign(last, got);
+      // A flight held for a person, queued, waiting on another agent, or kept
+      // up only by its pull request is not producing output right now.
+      const waiting = kind === 'hold' || kind === 'check' || OVER.has(lastRun.status) || lastRun.status === 'waiting' || !lastRun.started;
+      if (waiting && got.airspeed !== undefined) { last.airspeed = 0; last.speedReason = 'waiting'; delete last.speedBasis; }
+      if (!(last.airspeed > 0)) delete last.speedBasis;
+    }
+  }
   return out;
 }
 

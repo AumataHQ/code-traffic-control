@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to Code Traffic Control (CTC) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.1.0] - 2027-01-02
+
+### Added
+
+- **Since you left (Briefing):** Tracks open questions, shared failures, and state changes since each browser's last visit, with per-browser markers, snoozes, and bounded history (`briefing.js`, `docs/briefing.md`).
+- **Clearance:** Explains per-PR readiness blockers and displays local test freshness separately from CI checks (`clearance.js`, `docs/clearance.md`).
+- **After landing:** Follows post-merge checks, deployments, reverts, and recoveries on landed flights (`after.js`, `docs/after.md`).
+- **Weather:** Groups repeated check failures, long shared runner queues, and optional public provider status summaries in Terminal (`weather.js`, `docs/weather.md`).
+- **Flight crew:** Displays helper counts, parent/child flight lineage, explicit waits, and repeated failures without double-counting attached flights (`helpers.js`, `docs/crew.md`).
+- **Lost luggage and opt-in cleanup:** Flags local uncommitted or unmerged work left behind after a run ends, distinguishes pending handoffs, and supports optional cleanup requests for single or all ready items (`luggage.js`, `cleanup.js`, `docs/luggage.md`).
+- **Coordinator preflight:** Adds a read-only CLI and stdio overlap check comparing planned edits against active flights, open PRs, and local commits (`preflight.js`, `preflight-git.js`, `preflight-snapshot.js`, `docs/preflight.md`).
+- **Airspeed and elevation:** Estimates live output speed (tokens per second, with measurement basis) and branch size elevation (changed lines, excluding lock and generated files) on the radar and flight details across Claude Code, Codex, OpenCode, and provider session records (`reporter.py`, `web/app.js`).
+- **Usage collector and plan valuation:** Collects local token usage from Claude Code and Codex logs, estimates full-plan API value in Fuel, exports local JSON summaries (`node usage-summary.js`), keeps quota pools separate, supports optional local quota gauges and cached limit sampling, and allows optional private plan-price overrides (`usage.py`, `usage-store.js`, `usage-meter.js`, `usage-rates.js`, `usage-value.js`, `usage-summary.js`, `usage-limits.py`, `fuel-local.js`, `install-usage.sh`, `docs/usage.md`, `docs/usage-limits.md`, `docs/usage-provider-records.md`).
+- **Held gates:** Optional SSH check for runner hosts that intentionally hold gates back, showing `Held` instead of `Missing` in Terminal (`held.js`).
+- **Optional Emergent.FM header radio:** Adds an optional ambient radio stream toggle in the dashboard header (`web/app.js`, `web/page.html`, `web/style.css`).
+- **In-place dashboard explanations:** Adds contextual explanations for Weather, Lost luggage, and other dashboard labels.
+- **Public release documentation and automation:** Adds README status badges and links to project policies, `CHANGELOG.md`, and `.github/workflows/release.yml` for tag-triggered GitHub Releases.
+
+### Changed
+
+- **Compact persistent quota gauges:** Persists usage bars and renders provider quota gauges in a compact layout with separate quota pools.
+- **Multi-PR flight tracking:** Follows the pull request whose checks are actively running and preserves open pull requests when a run is cut short and resumed.
+- **Modular flight data and test discovery:** Splits flight data and panel templates into sections and auto-discovers test suites in `test/run.js`.
+
+### Fixed
+
+- Queued follow-up messages no longer overwrite an active plane's working state or writer attribution.
+- Landed flights stay off the Checks ring and live arrivals are counted immediately without double-counting attached flights.
+- Usage readings remain accurate across system clock jumps.
+- Verified workflow triggers are recovered for jobs cached before upgrades.
+- Radar redraws cleanly after zero-width layouts, and mobile header navigation stays clear of the radio control and double-digit badges.
+
+### Security
+
+- Restricted the dashboard Content Security Policy `media-src` directive to permit only the Emergent.FM station stream.
+- Failed closed on local quota refresh errors and rejected ambiguous local label maps.
+- Added tag-triggered GitHub Release publishing that requires a strict stable semver tag, matching `package.json` version, verified `main` commit with a passing `ci.yml` `Quality gate`, and executes no untrusted repository code with a write token.
+
+## [1.0.0] - 2026-12-31
+
+### Added
+
+- Initial public release of Code Traffic Control (CTC): live radar scope and wall display, split-flap departure board, callsigns, ETAs, remote answering, file collision warnings, subscription fuel gauges, and Terminal runner gate tracking.
+
+[1.1.0]: https://github.com/AumataHQ/code-traffic-control/compare/dea4a0c...v1.1.0
+[1.0.0]: https://github.com/AumataHQ/code-traffic-control/commit/dea4a0c

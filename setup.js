@@ -59,7 +59,8 @@ console.log(`Settings written to ${CONFIG}`);
 const units = HOME + '/.config/systemd/user', q = s => `"${s.replace(/[\\"]/g, '\\$&').replaceAll('%', '%%')}"`, PATHS = [...new Set([path.dirname(process.execPath), path.dirname(gh), '/usr/local/bin', '/usr/bin', '/bin', HOME + '/.local/bin'])].join(':');
 const unit = (about, after, body) => `[Unit]\nDescription=${about}\nAfter=${after}\n[Service]\n${body}\nRestart=always\nRestartSec=5\nMemoryMax=600M\nNoNewPrivileges=yes\n[Install]\nWantedBy=default.target\n`;
 fs.mkdirSync(units, {recursive: true});
-fs.writeFileSync(units + '/meistermoto.service', unit('CTC tower', 'network-online.target', `WorkingDirectory=${DIR.replaceAll('%', '%%')}\nEnvironment=${q('PATH=' + PATHS)}\nExecStart=${q(process.execPath)} --disable-warning=ExperimentalWarning server.js`));
+// The tower starts a helper to work out what a plan is worth. If that runs out of memory, only the helper stops
+fs.writeFileSync(units + '/meistermoto.service', unit('CTC tower', 'network-online.target', `WorkingDirectory=${DIR.replaceAll('%', '%%')}\nEnvironment=${q('PATH=' + PATHS)}\nExecStart=${q(process.execPath)} --disable-warning=ExperimentalWarning server.js\nOOMPolicy=continue`));
 fs.writeFileSync(units + '/meistermoto-reporter.service', unit('CTC reporter', 'meistermoto.service', `Environment=MEISTERMOTO_TOWER=http://127.0.0.1:${port}\nEnvironment=${q('T3CODE_HOME=' + (process.env.T3CODE_HOME || HOME + '/.t3'))}\nExecStart=${q(python)} -I ${q(DIR + '/reporter.py')}\nNice=10`));
 process.env.XDG_RUNTIME_DIR ||= `/run/user/${process.getuid()}`;
 const started = run('systemctl', '--user', 'daemon-reload') !== null && run('systemctl', '--user', 'enable', '--now', 'meistermoto', 'meistermoto-reporter') !== null;

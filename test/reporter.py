@@ -10,7 +10,7 @@ def ok(n, v, x=""):
 
 
 src = sqlite3.connect("file:" + os.path.expanduser("~/.t3/userdata/statev2.sqlite") + "?mode=ro", uri=True); c = sqlite3.connect(DB, isolation_level=None); c.execute("pragma journal_mode=wal")
-for t, w in (("projection_projects", ""), (T + "threads", ""), (T + "runs", ""), (T + "runtime_requests", ""), (T + "subagents", " limit 1"), (T + "turn_items", " where type='user_input_request' limit 50")):
+for t, w in (("projection_projects", ""), (T + "threads", ""), (T + "runs", ""), (T + "runtime_requests", ""), (T + "subagents", " limit 0"), (T + "turn_items", " where type='user_input_request' limit 50")):
     c.execute(src.execute("select sql from sqlite_master where type='table' and name=?", (t,)).fetchone()[0]); rows = src.execute(f"select * from {t}{w}").fetchall()
     if rows: c.executemany(f"insert into {t} values({','.join('?' * len(rows[0]))})", rows)
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
@@ -21,7 +21,8 @@ said = sys.stdin.read(); open({D + "/said"!r}, "a").write(json.dumps([sys.argv[1
 if said == "Refuse": sys.exit("Thread is waiting on a question this message does not answer.")
 sqlite3.connect({DB!r}, isolation_level=None, timeout=5).execute("update {T}runtime_requests set status='resolved' where runtime_request_id=?", ("test-request",))
 """); os.chmod(D + "/t3bin", 0o755)
-env = {**os.environ, "MEISTERMOTO_T3": D + "/t3bin", "MEISTERMOTO_ANSWERS": D + "/answers.json", "MEISTERMOTO_CONFIG": D + "/c.json", "MEISTERMOTO_DATA": D + "/data", "MEISTERMOTO_LOCAL": "1", "MEISTERMOTO_NO_GITHUB": "1", "MEISTERMOTO_T3_DB": DB, "MEISTERMOTO_TOWER": f"http://127.0.0.1:{port}"}
+# This fixture owns the helper count. Don't import an arbitrary T3 helper or live standalone sessions.
+env = {**os.environ, "HOME": D, "MEISTERMOTO_T3": D + "/t3bin", "MEISTERMOTO_ANSWERS": D + "/answers.json", "MEISTERMOTO_CONFIG": D + "/c.json", "MEISTERMOTO_DATA": D + "/data", "MEISTERMOTO_LOCAL": "1", "MEISTERMOTO_NO_GITHUB": "1", "MEISTERMOTO_T3_DB": DB, "MEISTERMOTO_TOWER": f"http://127.0.0.1:{port}"}
 P = [subprocess.Popen(["node", "--disable-warning=ExperimentalWarning", "server.js"], cwd=R, env=env, stdout=subprocess.DEVNULL)]; time.sleep(1); P.append(subprocess.Popen([sys.executable, "-I", R + "/reporter.py"], env=env))
 state = lambda: json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/state", timeout=5))
 
