@@ -4,6 +4,22 @@ All notable changes to Code Traffic Control (CTC) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2027-01-02
+
+### Added
+
+- Added a code of conduct and guidance on finding reviewers and recording independent review evidence.
+- Added CI checks for Node.js 22.13.0 and Python 3.9 and enabled weekly Dependabot checks for Ruff.
+
+### Changed
+
+- Clarified how to install, update and remove the Linux tower, additional reporters and optional usage collectors. Documented which Fuel readings come from local quota data.
+- Updated Playwright from 1.65.1 to 1.66.1 for browser tests.
+
+### Fixed
+
+- The Linux setup test now waits for services in both temporary homes to exit before deleting test data.
+
 ## [1.1.0] - 2027-01-02
 
 ### Added
@@ -48,5 +64,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Initial public release of Code Traffic Control (CTC): live radar scope and wall display, split-flap departure board, callsigns, ETAs, remote answering, file collision warnings, subscription fuel gauges, and Terminal runner gate tracking.
 
+[1.1.1]: https://github.com/AumataHQ/code-traffic-control/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AumataHQ/code-traffic-control/compare/dea4a0c...v1.1.0
 [1.0.0]: https://github.com/AumataHQ/code-traffic-control/commit/dea4a0c
